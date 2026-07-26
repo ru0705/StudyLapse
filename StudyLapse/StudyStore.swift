@@ -6,9 +6,10 @@
 //
 
 import Foundation
-import Combine
+import Observation
 import SwiftData
 import SwiftUI
+import UIKit
 
 enum StudyMode: String, CaseIterable, Codable, Identifiable {
     case solo = "一人で勉強"
@@ -26,6 +27,16 @@ enum StudyMode: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+enum ProfileAvatarEmoji {
+    static let defaultValue = "🙂"
+    static let choices = ["🙂", "😎", "🤓", "😊", "🥳", "😺", "🐶", "🐼", "🐸", "🦊", "🐻", "🐨", "🦁", "🐰", "🐹", "🍀", "🌈", "⭐️", "🔥", "🎧", "📚", "✏️", "🎯", "🚀"]
+
+    static func normalized(_ value: String?) -> String {
+        guard let value, choices.contains(value) else { return defaultValue }
+        return value
+    }
+}
+
 struct StudySession: Identifiable, Codable, Equatable {
     let id: UUID
     var subject: String
@@ -35,9 +46,24 @@ struct StudySession: Identifiable, Codable, Equatable {
     var mode: StudyMode
     var friendName: String
     var recordingFileName: String?
+    var remoteVideoPath: String? = nil
+    var remoteThumbnailPath: String? = nil
+    var syncState: StudySyncState = .local
 
     var duration: TimeInterval {
         endedAt.timeIntervalSince(startedAt)
+    }
+}
+
+enum StudySyncState: String, Codable, Equatable {
+    case local
+    case pending
+    case uploading
+    case synced
+    case failed
+
+    var isCloudSynced: Bool {
+        self == .synced
     }
 }
 
@@ -61,6 +87,8 @@ struct FriendProfile: Identifiable {
     var currentSubject: String?
     var studyStartedAt: Date?
     var statusMessage: String
+    var avatarEmoji: String = ProfileAvatarEmoji.defaultValue
+    var isOnline: Bool = false
 }
 
 struct StreakSnapshot {
@@ -101,19 +129,317 @@ struct DailyStudySummary {
 }
 
 @MainActor
-final class StudyStore: ObservableObject {
-    @Published private(set) var sessions: [StudySession] = []
-    @Published var activeSession: ActiveStudySession? {
+@Observable
+final class StudyStore {
+    private(set) var sessions: [StudySession] = []
+    var activeSession: ActiveStudySession? {
         didSet { refreshFriendStates() }
     }
-    @Published var friends: [FriendProfile] = []
+    var friends: [FriendProfile] = []
+    private(set) var cloudProfile: CloudProfile?
+    private(set) var cloudStreak: CloudStreakState?
+    private(set) var cloudErrorMessage: String?
+    private(set) var requiresCloudProfileSetup = false
+    private(set) var friendRequests: [CloudFriendRequest] = []
+    private(set) var isLoadingFriends = false
+    private(set) var friendOperationMessage: String?
+    private(set) var incomingCall: CloudCallInvite?
+    private(set) var activeCall: CloudCallInvite?
+    private(set) var isRefreshingCalls = false
+    private(set) var callErrorMessage: String?
 
     private let modelContext: ModelContext
+    private let cloudRepository = StudyCloudRepository()
+    private var remoteMediaURLs: [UUID: URL] = [:]
+    private var callRefreshTask: Task<Void, Never>?
+    private var callHeartbeatTask: Task<Void, Never>?
+    private var presenceHeartbeatTask: Task<Void, Never>?
 
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
         load()
         refreshFriendStates()
+    }
+
+    var isCloudSyncEnabled: Bool {
+        cloudProfile != nil
+    }
+
+    func restoreCloudSession() async {
+        guard let userID = await cloudRepository.currentUserID() else { return }
+
+        do {
+            cloudProfile = try await cloudRepository.profile(for: userID)
+            requiresCloudProfileSetup = cloudProfile == nil
+            guard cloudProfile != nil else { return }
+            await refreshCloudData()
+            await refreshFriendData()
+            await beginCallMonitoring()
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    func authenticateCloudAccount(idToken: String) async {
+        do {
+            let userID = try await cloudRepository.signInWithApple(idToken: idToken)
+            cloudProfile = try await cloudRepository.profile(for: userID)
+            requiresCloudProfileSetup = cloudProfile == nil
+            cloudErrorMessage = nil
+
+            if cloudProfile != nil {
+                await refreshCloudData()
+                await refreshFriendData()
+                await beginCallMonitoring()
+            }
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    func createCloudProfile(displayName: String, grade: String) async {
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGrade = grade.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedGrade.isEmpty,
+              let userID = await cloudRepository.currentUserID() else {
+            return
+        }
+
+        do {
+            cloudProfile = try await cloudRepository.createProfile(
+                userID: userID,
+                displayName: trimmedName,
+                grade: trimmedGrade
+            )
+            requiresCloudProfileSetup = false
+            cloudErrorMessage = nil
+            await syncLocalHistory()
+            await refreshCloudData()
+            await refreshFriendData()
+            await beginCallMonitoring()
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    func updateCloudProfile(displayName: String, grade: String, avatarEmoji: String) async {
+        guard let userID = await cloudRepository.currentUserID(),
+              cloudProfile != nil else { return }
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let level = grade.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !level.isEmpty else { return }
+
+        do {
+            cloudProfile = try await cloudRepository.updateProfile(
+                userID: userID,
+                displayName: name,
+                grade: level,
+                avatarEmoji: ProfileAvatarEmoji.normalized(avatarEmoji)
+            )
+            cloudErrorMessage = nil
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    func refreshFriendData() async {
+        guard isCloudSyncEnabled else {
+            friendRequests = []
+            refreshFriendStates()
+            return
+        }
+        isLoadingFriends = true
+        defer { isLoadingFriends = false }
+        do {
+            let (cloudFriends, requests) = try await (
+                cloudRepository.fetchFriends(), cloudRepository.fetchReceivedFriendRequests()
+            )
+            var loadedFriends: [FriendProfile] = []
+            for friend in cloudFriends {
+                let presence = try await cloudRepository.fetchPresence(for: friend.profile.id)
+                loadedFriends.append(FriendProfile(
+                    id: friend.profile.id,
+                    name: friend.profile.displayName,
+                    grade: friend.profile.grade,
+                    accent: Self.accentColor(for: friend.profile.id),
+                    streakDays: friend.streak?.currentDays ?? 0,
+                    isStudying: friend.activeSession != nil,
+                    currentSubject: friend.activeSession?.subject,
+                    studyStartedAt: friend.activeSession?.startedAt,
+                    statusMessage: friend.activeSession?.memo.isEmpty == false ? friend.activeSession!.memo : "今は勉強していません",
+                    avatarEmoji: ProfileAvatarEmoji.normalized(friend.profile.avatarEmoji),
+                    isOnline: presence?.isOnline ?? false
+                ))
+            }
+            friends = loadedFriends
+            friendRequests = requests
+            friendOperationMessage = nil
+        } catch {
+            friendOperationMessage = error.localizedDescription
+        }
+    }
+
+    func sendFriendRequest(friendCode: String) async -> CloudProfile? {
+        let code = friendCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return nil }
+        do {
+            let profile = try await cloudRepository.lookupFriend(friendCode: code)
+            guard profile != nil else {
+                friendOperationMessage = "招待コードが見つかりません。"
+                return nil
+            }
+            try await cloudRepository.requestFriendship(friendCode: code)
+            friendOperationMessage = "フレンド申請を送りました。"
+            return profile
+        } catch {
+            friendOperationMessage = Self.friendErrorMessage(error)
+            return nil
+        }
+    }
+
+    func respondToFriendRequest(_ request: CloudFriendRequest, accept: Bool) async {
+        do {
+            try await cloudRepository.respondToFriendRequest(id: request.id, accept: accept)
+            friendOperationMessage = accept ? "フレンドになりました。" : "申請を拒否しました。"
+            await refreshFriendData()
+        } catch {
+            friendOperationMessage = Self.friendErrorMessage(error)
+        }
+    }
+
+    func beginCallMonitoring() async {
+        guard isCloudSyncEnabled, let userID = await cloudRepository.currentUserID() else { return }
+        await updatePresence(isForeground: true, userID: userID)
+
+        callRefreshTask?.cancel()
+        callRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshCallState()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+
+        presenceHeartbeatTask?.cancel()
+        presenceHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled else { return }
+                await self?.updatePresence(isForeground: true, userID: userID)
+            }
+        }
+    }
+
+    func updateAppPresence(isForeground: Bool) async {
+        guard let userID = await cloudRepository.currentUserID() else { return }
+        if !isForeground {
+            presenceHeartbeatTask?.cancel()
+        }
+        await updatePresence(isForeground: isForeground, userID: userID)
+        if isForeground {
+            await beginCallMonitoring()
+        }
+    }
+
+    func startCall(with friend: FriendProfile) async {
+        guard activeCall == nil else {
+            callErrorMessage = "すでに通話中です。"
+            return
+        }
+        do {
+            activeCall = try await cloudRepository.createCallInvite(calleeUserID: friend.id)
+            callErrorMessage = nil
+        } catch {
+            callErrorMessage = Self.callErrorMessage(for: error)
+        }
+    }
+
+    func answerIncomingCall() async {
+        guard let incomingCall else { return }
+        do {
+            activeCall = try await cloudRepository.updateCallInviteStatus(callID: incomingCall.id, status: "accepted")
+            beginCallHeartbeat()
+            self.incomingCall = nil
+            callErrorMessage = nil
+        } catch {
+            callErrorMessage = Self.callErrorMessage(for: error)
+        }
+    }
+
+    func declineIncomingCall() async {
+        guard let incomingCall else { return }
+        do {
+            _ = try await cloudRepository.updateCallInviteStatus(callID: incomingCall.id, status: "declined")
+            self.incomingCall = nil
+        } catch {
+            callErrorMessage = Self.callErrorMessage(for: error)
+        }
+    }
+
+    func endCall() async {
+        guard let activeCall else { return }
+        let status = activeCall.status == "ringing" ? "cancelled" : "ended"
+        do {
+            _ = try await cloudRepository.updateCallInviteStatus(callID: activeCall.id, status: status)
+        } catch {
+            callErrorMessage = Self.callErrorMessage(for: error)
+        }
+        self.activeCall = nil
+        callHeartbeatTask?.cancel()
+        callHeartbeatTask = nil
+    }
+
+    private func refreshCallState() async {
+        guard isCloudSyncEnabled else { return }
+        isRefreshingCalls = true
+        defer { isRefreshingCalls = false }
+        do {
+            let incoming = try await cloudRepository.fetchIncomingCallInvites()
+            if incomingCall == nil { incomingCall = incoming.first }
+
+            if let activeCall,
+               let updated = try await cloudRepository.fetchCallInvite(id: activeCall.id) {
+                self.activeCall = updated
+                if updated.status == "accepted" {
+                    beginCallHeartbeat()
+                }
+                if ["declined", "cancelled", "ended", "failed"].contains(updated.status) {
+                    self.activeCall = nil
+                    callHeartbeatTask?.cancel()
+                    callHeartbeatTask = nil
+                    if updated.status != "ended" { callErrorMessage = "通話は終了しました。" }
+                }
+            }
+        } catch {
+            // The next polling cycle retries transient realtime or network failures.
+        }
+    }
+
+    private func beginCallHeartbeat() {
+        guard activeCall?.status == "accepted", callHeartbeatTask == nil else { return }
+        callHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(20))
+                } catch {
+                    return
+                }
+                guard let self, let callID = self.activeCall?.id else { return }
+                do {
+                    try await self.cloudRepository.heartbeatCall(callID: callID)
+                } catch {
+                    // A later polling cycle or heartbeat can recover from transient network loss.
+                }
+            }
+        }
+    }
+
+    private func updatePresence(isForeground: Bool, userID: UUID) async {
+        do {
+            try await cloudRepository.upsertPresence(userID: userID, isForeground: isForeground)
+            if isForeground { await refreshFriendData() }
+        } catch {
+            // Presence is advisory. A failed heartbeat must not block studying.
+        }
     }
 
     var totalStudyTime: TimeInterval {
@@ -127,6 +453,10 @@ final class StudyStore: ObservableObject {
     }
 
     var streakSnapshot: StreakSnapshot {
+        if let cloudStreak, isCloudSyncEnabled {
+            return cloudStreakSnapshot(cloudStreak)
+        }
+
         let calendar = Calendar.studyCalendar
         let studiedDays = uniqueStudiedDays()
         let today = calendar.startOfDay(for: Date())
@@ -201,6 +531,9 @@ final class StudyStore: ObservableObject {
     }
 
     func recordingURL(for session: StudySession) -> URL? {
+        if let remoteURL = remoteMediaURLs[session.id] {
+            return remoteURL
+        }
         guard let fileName = session.recordingFileName else { return nil }
         return recordingURL(forFileName: fileName)
     }
@@ -210,7 +543,7 @@ final class StudyStore: ObservableObject {
     }
 
     func featuredSession(on date: Date) -> StudySession? {
-        sessions(on: date).first { $0.recordingFileName != nil } ?? sessions(on: date).first
+        sessions(on: date).first { recordingURL(for: $0) != nil } ?? sessions(on: date).first
     }
 
     func dailySummary(on date: Date) -> DailyStudySummary {
@@ -257,6 +590,12 @@ final class StudyStore: ObservableObject {
         modelContext.insert(ActiveStudySessionRecord(activeSession: newActiveSession))
         saveContext()
         activeSession = newActiveSession
+
+        if isCloudSyncEnabled {
+            Task {
+                await syncActiveSession(newActiveSession)
+            }
+        }
         return true
     }
 
@@ -295,13 +634,15 @@ final class StudyStore: ObservableObject {
         sessions.insert(finishedSession, at: 0)
         sessions.sort { $0.startedAt > $1.startedAt }
         self.activeSession = nil
+
+        if isCloudSyncEnabled {
+            Task {
+                await syncFinishedSession(finishedSession)
+            }
+        }
     }
 
     private func load() {
-        if fetchSessionRecords().isEmpty {
-            seedSampleSessions()
-        }
-
         sessions = fetchSessionRecords().map(\.studySession)
         activeSession = fetchActiveRecord()?.activeStudySession
     }
@@ -343,13 +684,6 @@ final class StudyStore: ObservableObject {
         }
     }
 
-    private func seedSampleSessions() {
-        for session in StudySession.sampleSessions {
-            modelContext.insert(StudySessionRecord(session: session))
-        }
-        saveContext()
-    }
-
     private func recordingDirectory() -> URL {
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StudyRecordings", isDirectory: true)
@@ -358,6 +692,7 @@ final class StudyStore: ObservableObject {
     }
 
     private func refreshFriendStates() {
+        guard !isCloudSyncEnabled else { return }
         var baseFriends = FriendProfile.mockFriends
 
         if let activeSession, activeSession.mode == .withFriends,
@@ -369,6 +704,185 @@ final class StudyStore: ObservableObject {
         }
 
         friends = baseFriends
+    }
+
+    private static func accentColor(for id: UUID) -> Color {
+        let palette: [Color] = [
+            Color(red: 0.82, green: 0.73, blue: 0.69),
+            Color(red: 0.58, green: 0.46, blue: 0.34),
+            Color(red: 0.62, green: 0.71, blue: 0.77)
+        ]
+        return palette[abs(id.uuidString.hashValue) % palette.count]
+    }
+
+    private static func friendErrorMessage(_ error: Error) -> String {
+        let text = error.localizedDescription
+        if text.localizedCaseInsensitiveContains("not found") { return "招待コードが見つかりません。" }
+        if text.localizedCaseInsensitiveContains("yourself") { return "自分自身は追加できません。" }
+        if text.localizedCaseInsensitiveContains("already friends") { return "すでにフレンドです。" }
+        if text.localizedCaseInsensitiveContains("already pending") { return "すでにフレンド申請を送っています。" }
+        return "フレンド操作に失敗しました。通信状況を確認してもう一度試してください。"
+    }
+
+    private static func callErrorMessage(for error: Error) -> String {
+        let text = error.localizedDescription.lowercased()
+        if text.contains("not friends") { return "フレンドとだけ通話できます。" }
+        if text.contains("already in call") { return "どちらかがすでに通話中です。" }
+        if text.contains("not authenticated") { return "通話にはAppleサインインが必要です。" }
+        return "通話を開始できませんでした。通信状況を確認してもう一度試してください。"
+    }
+
+    private func syncActiveSession(_ session: ActiveStudySession) async {
+        guard let userID = await cloudRepository.currentUserID() else { return }
+        do {
+            try await cloudRepository.createActiveSession(session, userID: userID)
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncFinishedSession(_ session: StudySession) async {
+        do {
+            let remoteSession = try await cloudRepository.complete(session)
+            if let userID = await cloudRepository.currentUserID() {
+                try? await cloudRepository.deleteActiveSession(userID: userID)
+            }
+
+            var updatedSession = remoteSession.studySession
+            if let localURL = localRecordingURL(for: session) {
+                let remotePath = try await cloudRepository.uploadVideo(
+                    localURL: localURL,
+                    userID: remoteSession.userId,
+                    sessionID: session.id
+                )
+                try await cloudRepository.markMediaUploaded(
+                    sessionID: session.id,
+                    videoPath: remotePath
+                )
+                updatedSession.remoteVideoPath = remotePath
+                updatedSession.syncState = .synced
+                remoteMediaURLs[session.id] = try await cloudRepository.playableURL(for: remotePath)
+            } else {
+                updatedSession.syncState = .synced
+            }
+
+            replaceLocalSession(with: updatedSession)
+            cloudStreak = try await cloudRepository.fetchStreak()
+            cloudErrorMessage = nil
+        } catch {
+            markSessionSyncFailed(id: session.id, message: error.localizedDescription)
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func syncLocalHistory() async {
+        for session in sessions where !isSampleSession(session) && session.syncState != .synced {
+            await syncFinishedSession(session)
+        }
+    }
+
+    private func refreshCloudData() async {
+        do {
+            let remoteSessions = try await cloudRepository.fetchMySessions().map(\.studySession)
+            let pendingLocalSessions = sessions.filter {
+                !$0.syncState.isCloudSynced && !isSampleSession($0)
+            }
+            var merged = Dictionary(uniqueKeysWithValues: remoteSessions.map { ($0.id, $0) })
+            for localSession in pendingLocalSessions {
+                guard var remoteSession = merged[localSession.id] else {
+                    merged[localSession.id] = localSession
+                    continue
+                }
+
+                // Keep the on-device recording playable while the matching cloud row finishes media sync.
+                remoteSession.recordingFileName = localSession.recordingFileName
+                if remoteSession.remoteVideoPath == nil {
+                    remoteSession.remoteVideoPath = localSession.remoteVideoPath
+                    remoteSession.remoteThumbnailPath = localSession.remoteThumbnailPath
+                    remoteSession.syncState = localSession.syncState
+                }
+                merged[localSession.id] = remoteSession
+            }
+            sessions = merged.values.sorted { $0.startedAt > $1.startedAt }
+
+            for session in remoteSessions {
+                guard let path = session.remoteVideoPath else { continue }
+                remoteMediaURLs[session.id] = try? await cloudRepository.playableURL(for: path)
+            }
+            cloudStreak = try await cloudRepository.fetchStreak()
+        } catch {
+            cloudErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func cloudStreakSnapshot(_ streak: CloudStreakState) -> StreakSnapshot {
+        let current = streak.currentDays
+        let nextMilestone = max(((max(current, 0) / 7) + 1) * 7, 7)
+        let remaining = max(nextMilestone - current, 0)
+        let progress = Double(current % 7) / 7.0
+        let studiedDays = uniqueStudiedDays()
+        let calendar = Calendar.studyCalendar
+        let today = calendar.startOfDay(for: Date())
+        let isAtRiskToday = !studiedDays.contains(today) && studiedDays.contains(
+            calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        )
+
+        return StreakSnapshot(
+            currentDays: current,
+            bestDays: streak.bestDays,
+            studyDaysThisWeek: studyDaysThisWeek(using: studiedDays),
+            earnedTickets: streak.availableTickets + streak.usedTickets,
+            availableTickets: streak.availableTickets,
+            usedTickets: streak.usedTickets,
+            isAtRiskToday: isAtRiskToday,
+            nextMilestone: nextMilestone,
+            remainingToNextMilestone: remaining,
+            progressToNextMilestone: progress,
+            statusMessage: current == 0
+                ? "今日の1回目を始めてストリークを作ろう"
+                : "あと\(remaining)日で\(nextMilestone)日達成",
+            protectionMessage: streak.availableTickets > 0
+                ? "保護チケット \(streak.availableTickets)枚"
+                : "7日連続で保護チケットを獲得"
+        )
+    }
+
+    private func localRecordingURL(for session: StudySession) -> URL? {
+        guard let fileName = session.recordingFileName else { return nil }
+        let url = recordingURL(forFileName: fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    private func replaceLocalSession(with session: StudySession) {
+        sessions.removeAll { $0.id == session.id }
+        sessions.insert(session, at: 0)
+        sessions.sort { $0.startedAt > $1.startedAt }
+
+        if let record = fetchSessionRecords().first(where: { $0.id == session.id }) {
+            record.remoteVideoPath = session.remoteVideoPath
+            record.remoteThumbnailPath = session.remoteThumbnailPath
+            record.syncStateRawValue = session.syncState.rawValue
+            record.lastSyncError = nil
+            saveContext()
+        }
+    }
+
+    private func markSessionSyncFailed(id: UUID, message: String) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].syncState = .failed
+
+        if let record = fetchSessionRecords().first(where: { $0.id == id }) {
+            record.syncStateRawValue = StudySyncState.failed.rawValue
+            record.lastSyncError = message
+            saveContext()
+        }
+    }
+
+    private func isSampleSession(_ session: StudySession) -> Bool {
+        Set([
+            "図形と方程式を2問解いた", "長文2題と復習", "無機まとめノート", "記述対策を1セット",
+            "微分の復習", "単語テスト", "古文単語と文法", "力学の問題演習", "有機のまとめ", "ベクトルの添削直し"
+        ]).contains(session.memo)
     }
 
     private func uniqueStudiedDays() -> [Date] {
@@ -477,7 +991,10 @@ extension StudySessionRecord {
             endedAt: session.endedAt,
             modeRawValue: session.mode.rawValue,
             friendName: session.friendName,
-            recordingFileName: session.recordingFileName
+            recordingFileName: session.recordingFileName,
+            remoteVideoPath: session.remoteVideoPath,
+            remoteThumbnailPath: session.remoteThumbnailPath,
+            syncStateRawValue: session.syncState.rawValue
         )
     }
 
@@ -490,7 +1007,10 @@ extension StudySessionRecord {
             endedAt: endedAt,
             mode: StudyMode(rawValue: modeRawValue) ?? .solo,
             friendName: friendName,
-            recordingFileName: recordingFileName
+            recordingFileName: recordingFileName,
+            remoteVideoPath: remoteVideoPath,
+            remoteThumbnailPath: remoteThumbnailPath,
+            syncState: StudySyncState(rawValue: syncStateRawValue ?? StudySyncState.local.rawValue) ?? .local
         )
     }
 }

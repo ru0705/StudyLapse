@@ -11,7 +11,8 @@ import SwiftData
 @main
 struct StudyLapseApp: App {
     private let modelContainer: ModelContainer
-    @StateObject private var store: StudyStore
+    private let persistenceRecoveryMessage: String?
+    @State private var store: StudyStore
 
     init() {
         do {
@@ -20,17 +21,56 @@ struct StudyLapseApp: App {
                 ActiveStudySessionRecord.self
             )
             modelContainer = container
-            _store = StateObject(wrappedValue: StudyStore(modelContext: container.mainContext))
+            persistenceRecoveryMessage = nil
+            UserDefaults.standard.removeObject(forKey: "StudyLapse.persistenceRecoveryMessage")
+            _store = State(initialValue: StudyStore(modelContext: container.mainContext))
         } catch {
-            fatalError("Failed to create SwiftData container: \(error)")
+            let message = "端末内の記録を保護するため、データベースを開けませんでした。アプリを終了して再度開いてください。解決しない場合は、記録を削除する前にサポートへ連絡してください。"
+            UserDefaults.standard.set(error.localizedDescription, forKey: "StudyLapse.persistenceRecoveryMessage")
+
+            // Never delete the persistent store after a migration failure.
+            let configuration = ModelConfiguration(isStoredInMemoryOnly: true)
+            let fallbackContainer = try! ModelContainer(
+                for: StudySessionRecord.self,
+                ActiveStudySessionRecord.self,
+                configurations: configuration
+            )
+            modelContainer = fallbackContainer
+            persistenceRecoveryMessage = message
+            _store = State(initialValue: StudyStore(modelContext: fallbackContainer.mainContext))
         }
     }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
-                .environmentObject(store)
+            if let persistenceRecoveryMessage {
+                PersistenceRecoveryView(message: persistenceRecoveryMessage)
+            } else {
+                ContentView()
+                    .environment(store)
+            }
         }
         .modelContainer(modelContainer)
+    }
+}
+
+private struct PersistenceRecoveryView: View {
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "externaldrive.badge.exclamationmark")
+                .font(.system(size: 42, weight: .medium))
+                .foregroundStyle(.red)
+            Text("記録を安全に復旧中です")
+                .font(.title2.bold())
+            Text(message)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+            Text("この画面では既存データを削除しません。")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(28)
     }
 }

@@ -18,6 +18,11 @@ final class StudySessionRecord {
     var modeRawValue: String
     var friendName: String
     var recordingFileName: String?
+    var remoteVideoPath: String?
+    var remoteThumbnailPath: String?
+    // Optional keeps stores created before cloud sync compatible with lightweight migration.
+    var syncStateRawValue: String?
+    var lastSyncError: String?
 
     init(
         id: UUID,
@@ -27,7 +32,11 @@ final class StudySessionRecord {
         endedAt: Date,
         modeRawValue: String,
         friendName: String,
-        recordingFileName: String?
+        recordingFileName: String?,
+        remoteVideoPath: String? = nil,
+        remoteThumbnailPath: String? = nil,
+        syncStateRawValue: String? = "local",
+        lastSyncError: String? = nil
     ) {
         self.id = id
         self.subject = subject
@@ -37,6 +46,10 @@ final class StudySessionRecord {
         self.modeRawValue = modeRawValue
         self.friendName = friendName
         self.recordingFileName = recordingFileName
+        self.remoteVideoPath = remoteVideoPath
+        self.remoteThumbnailPath = remoteThumbnailPath
+        self.syncStateRawValue = syncStateRawValue
+        self.lastSyncError = lastSyncError
     }
 }
 

@@ -1,0 +1,31 @@
+{
+  "activityEntities" : [
+    "dataSourceCreated",
+    [
+      {
+        "createdDate" : "2026-07-26T05:20:22Z",
+        "event" : "dataSourceCreated",
+        "id" : "FFAE9344-F01A-454A-B3FD-518EA662960D",
+        "subtitle" : "Training",
+        "title" : "Data Source Created"
+      }
+    ]
+  ],
+  "createdDate" : "2026-07-26T05:20:22Z",
+  "dataPathRelativeToProjectURL" : "../Training/",
+  "dataResult" : {
+    "createdDate" : "2026-07-26T05:20:22Z",
+    "dataSourceID" : "B05DDB66-F7FB-42F8-947E-8C7EECCF0CFD",
+    "dataURL" : "file:///Users/kubota/Desktop/%E3%83%86%E3%82%99%E3%82%B9%E3%82%AF%E3%83%88%E3%83%83%E3%83%95%E3%82%9A%20-%20%E3%82%AF%E3%83%9B%E3%82%99%E3%82%BF%E3%81%AEMacBook%20Air/StudyLapse/CoreMLModel/StudyLapsePose/Training/"
+  },
+  "dataURL" : "file:///Users/kubota/Desktop/%E3%83%86%E3%82%99%E3%82%B9%E3%82%AF%E3%83%88%E3%83%83%E3%83%95%E3%82%9A%20-%20%E3%82%AF%E3%83%9B%E3%82%99%E3%82%BF%E3%81%AEMacBook%20Air/StudyLapse/CoreMLModel/StudyLapsePose/Training/",
+  "experimentIDs" : [
+    "8F8C75B1-7C0C-416B-A214-E5EBD73CCFFA"
+  ],
+  "id" : "B05DDB66-F7FB-42F8-947E-8C7EECCF0CFD",
+  "modifiedDate" : "2026-07-26T05:20:22Z",
+  "pathType" : 0,
+  "preferredFilename" : "Training",
+  "title" : "Training",
+  "version" : "1.0"
+}

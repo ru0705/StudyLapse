@@ -1,0 +1,29 @@
+{
+  "activityEntities" : [
+    "projectCreated",
+    [
+      {
+        "createdDate" : "2026-07-12T05:36:26Z",
+        "event" : "projectCreated",
+        "id" : "2780D7C0-C267-4D32-A1B5-9A2BB6B79776",
+        "subtitle" : "StudyLapsePose",
+        "title" : "Project Created"
+      }
+    ]
+  ],
+  "authorName" : "クボタ",
+  "createdDate" : "2026-07-12T05:36:26Z",
+  "description" : "",
+  "id" : "703B9DE4-2E25-4ECD-8B6A-0921B8E9388C",
+  "license" : "",
+  "location" : "",
+  "modifiedDate" : "2026-07-12T05:36:26Z",
+  "projectName" : "StudyLapsePose",
+  "settingsEntity" : {
+    "snapshotOnExtendTraining" : true,
+    "snapshotOnResumeTraining" : false
+  },
+  "taskType" : "actionClassifier",
+  "title" : "Action Classification",
+  "version" : "1.1"
+}

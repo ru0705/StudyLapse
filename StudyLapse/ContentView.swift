@@ -10,12 +10,14 @@ import Combine
 import SwiftData
 import AVFoundation
 import AVKit
+import UIKit
+import AuthenticationServices
+import WebRTC
 
 struct ContentView: View {
-    @EnvironmentObject private var store: StudyStore
-    @State private var selectedTab: AppTab = .home
+    @Environment(StudyStore.self) private var store
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isShowingStartSheet = false
-    @State private var calendarReselectCount = 0
     @StateObject private var cameraRecorder = CameraRecorder()
 
     var body: some View {
@@ -23,201 +25,672 @@ struct ContentView: View {
             AppBackground()
                 .ignoresSafeArea()
 
-            VStack(spacing: 0) {
-                Group {
-                    switch selectedTab {
-                    case .home:
-                        HomeScreen()
-                    case .calendar:
-                        CalendarScreen(scrollToInitialPositionTrigger: calendarReselectCount)
-                    case .focus:
-                        FocusSessionScreen(
-                            cameraRecorder: cameraRecorder,
-                            openStartSheet: {
-                                guard !store.hasActiveSession else { return }
-                                isShowingStartSheet = true
-                            }
-                        )
-                    case .friends:
-                        FriendsScreen()
-                    case .profile:
-                        ProfileScreen()
+            NavigationStack {
+                HomeScreen(
+                    startStudy: {
+                        isShowingStartSheet = true
                     }
-                }
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-
-            FloatingTabBar(
-                selectedTab: $selectedTab,
-                calendarRetapped: {
-                    calendarReselectCount += 1
-                },
-                startTapped: {
-                    selectedTab = .focus
-                    guard !store.hasActiveSession else { return }
-                    isShowingStartSheet = true
+                .fullScreenCover(isPresented: $isShowingStartSheet) {
+                    StudyFlowSheet(cameraRecorder: cameraRecorder)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
                 }
-            )
-            .ignoresSafeArea(edges: .bottom)
+            }
         }
-        .sheet(isPresented: $isShowingStartSheet) {
-            StartStudySheet()
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+        .task {
+            await store.restoreCloudSession()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            Task {
+                await store.updateAppPresence(isForeground: phase == .active)
+            }
+        }
+        .sheet(item: Binding(
+            get: { store.incomingCall },
+            set: { _ in }
+        )) { invite in
+            IncomingStudyCallSheet(invite: invite)
+                .presentationDetents([.medium])
+        }
+        .fullScreenCover(item: Binding(
+            get: { store.activeCall },
+            set: { _ in }
+        )) { invite in
+            StudyCallScreen(invite: invite)
         }
     }
 }
 
-private enum AppTab: String, CaseIterable {
-    case home = "ホーム"
-    case calendar = "カレンダー"
-    case focus = "勉強"
-    case friends = "フレンド"
-    case profile = "マイページ"
-
-    var icon: String {
-        switch self {
-        case .home: return "house"
-        case .calendar: return "calendar"
-        case .focus: return "plus"
-        case .friends: return "person.2"
-        case .profile: return "person"
-        }
-    }
+private enum HomeDestination: Hashable {
+    case calendar
+    case notifications
+    case profile
 }
 
 private struct HomeScreen: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
+    let startStudy: () -> Void
+    @Namespace private var zoomNamespace
+    @State private var selectedFriend: FriendProfile?
 
     var body: some View {
-        ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 18) {
-                ScreenHeader(title: "StudyLapse", trailingSystemImage: "bell")
-
-                VStack(alignment: .leading, spacing: 14) {
-                    HStack {
-                        Text("みんなのLog")
-                            .font(.system(size: 28, weight: .bold, design: .rounded))
-                        Spacer()
-                        Text("\(store.sessions.count)件")
-                            .font(.system(size: 14, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.secondary)
+        ZStack(alignment: .top) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    OnlineFriendsCarousel { friend in
+                        selectedFriend = friend
                     }
 
-                    if store.sessions.isEmpty {
-                        EmptyCard(
-                            title: "まだ勉強記録がありません",
-                            message: "下の + ボタンから最初の勉強を始めると、ここにログが並びます。"
-                        )
-                    } else {
-                        ForEach(store.sessions.prefix(6)) { session in
-                            LogRow(session: session)
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("みんなのLog")
+                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                            Spacer()
+                            Text("\(store.sessions.count)件")
+                                .font(.system(size: 14, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if store.sessions.isEmpty {
+                            EmptyCard(
+                                title: "まだ勉強記録がありません",
+                                message: "下の + ボタンから最初の勉強を始めると、ここにログが並びます。"
+                            )
+                        } else {
+                            ForEach(store.sessions.prefix(6)) { session in
+                                LogRow(session: session)
+                            }
                         }
                     }
+                    .padding(20)
+                    .cardStyle()
                 }
-                .padding(20)
-                .cardStyle()
+                .padding(.horizontal, 22)
+                .padding(.top, 88)
+                .padding(.bottom, 112)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 18)
-            .padding(.bottom, 36)
+
+            HomeHeader(zoomNamespace: zoomNamespace)
+
+            Button(action: startStudy) {
+                Image(systemName: "plus")
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 60, height: 60)
+                    .background(StudyTheme.accent, in: Circle())
+                    .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("勉強を始める")
+            .padding(.trailing, 22)
+            .padding(.bottom, 22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         }
+        .toolbar(.hidden, for: .navigationBar)
+        .confirmationDialog(
+            selectedFriend.map { "\($0.name)さんに通話しますか？" } ?? "通話しますか？",
+            isPresented: Binding(
+                get: { selectedFriend != nil },
+                set: { if !$0 { selectedFriend = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("勉強通話を開始") {
+                guard let selectedFriend else { return }
+                Task { await store.startCall(with: selectedFriend) }
+                self.selectedFriend = nil
+            }
+            Button("キャンセル", role: .cancel) { selectedFriend = nil }
+        } message: {
+            Text("音声とカメラを使って、一緒に勉強できます。")
+        }
+    }
+}
+
+private struct OnlineFriendsCarousel: View {
+    @Environment(StudyStore.self) private var store
+    let onSelect: (FriendProfile) -> Void
+
+    private var onlineFriends: [FriendProfile] {
+        store.friends.filter(\.isOnline)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("オンラインのフレンド")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                Spacer()
+                Text("\(onlineFriends.count)人")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            if onlineFriends.isEmpty {
+                Text("オンラインのフレンドがいると、ここから勉強通話を始められます。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+                    .background(StudyTheme.controlBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 14) {
+                        ForEach(onlineFriends) { friend in
+                            Button { onSelect(friend) } label: {
+                                VStack(spacing: 7) {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        ProfileAvatar(emoji: friend.avatarEmoji)
+                                            .frame(width: 58, height: 58)
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 15, height: 15)
+                                            .overlay(Circle().stroke(.white, lineWidth: 3))
+                                    }
+                                    Text(friend.name)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                    Text(friend.isStudying ? (friend.currentSubject ?? "勉強中") : "オンライン")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 76)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(friend.name)さんに勉強通話を発信")
+                        }
+                    }
+                    .padding(.horizontal, 2)
+                }
+            }
+        }
+        .padding(16)
+        .cardStyle()
+    }
+}
+
+private struct IncomingStudyCallSheet: View {
+    @Environment(StudyStore.self) private var store
+    let invite: CloudCallInvite
+
+    private var caller: FriendProfile? {
+        store.friends.first { $0.id == invite.callerUserId }
+    }
+
+    var body: some View {
+        VStack(spacing: 22) {
+            ProfileAvatar(emoji: caller?.avatarEmoji ?? ProfileAvatarEmoji.defaultValue)
+                .frame(width: 92, height: 92)
+            VStack(spacing: 6) {
+                Text("\(caller?.name ?? "フレンド")さんから勉強通話")
+                    .font(.title3.weight(.bold))
+                Text("カメラとマイクを使って一緒に勉強します")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 18) {
+                Button(role: .destructive) {
+                    Task { await store.declineIncomingCall() }
+                } label: {
+                    Label("拒否", systemImage: "phone.down.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.bordered)
+
+                Button {
+                    Task { await store.answerIncomingCall() }
+                } label: {
+                    Label("応答", systemImage: "phone.fill")
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(StudyTheme.accent)
+            }
+        }
+        .padding(26)
+    }
+}
+
+private struct StudyCallScreen: View {
+    @Environment(StudyStore.self) private var store
+    let invite: CloudCallInvite
+    @StateObject private var callService = StudyCallService()
+    @State private var stableInvite: CloudCallInvite
+    @State private var hasStartedConnection = false
+
+    init(invite: CloudCallInvite) {
+        self.invite = invite
+        _stableInvite = State(initialValue: invite)
+    }
+
+    private var peer: FriendProfile? {
+        let peerID = currentInvite.callerUserId == store.cloudProfile?.id ? currentInvite.calleeUserId : currentInvite.callerUserId
+        return store.friends.first { $0.id == peerID }
+    }
+
+    private var currentInvite: CloudCallInvite { stableInvite }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [Color.black, Color(red: 0.12, green: 0.11, blue: 0.1)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 0) {
+                ZStack(alignment: .bottomTrailing) {
+                    WebRTCVideoView(track: callService.remoteVideoTrack)
+                        .background(Color.black.opacity(0.35))
+                        .overlay {
+                            if isConnecting {
+                                ProgressView()
+                                    .tint(.white)
+                            }
+                        }
+
+                    WebRTCVideoView(track: callService.localVideoTrack, mirrored: true)
+                        .frame(width: 118, height: 164)
+                        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(.white.opacity(0.7), lineWidth: 1))
+                        .padding(20)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                VStack(spacing: 8) {
+                    Text(peer?.name ?? "フレンド")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                    Text(callStatusText)
+                        .font(.footnote)
+                        .foregroundStyle(.white.opacity(0.7))
+
+                    if case .failed = callService.state {
+                        HStack(spacing: 12) {
+                            Button {
+                                retryCall()
+                            } label: {
+                                Label("再試行", systemImage: "arrow.clockwise")
+                                    .frame(minWidth: 120)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(StudyTheme.accent)
+
+                            Button(role: .destructive) {
+                                endCall()
+                            } label: {
+                                Label("終了", systemImage: "xmark")
+                                    .frame(minWidth: 100)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.white)
+                        }
+                    }
+
+                    HStack(spacing: 24) {
+                        Button { callService.toggleMute() } label: {
+                            Image(systemName: callService.isMuted ? "mic.slash.fill" : "mic.fill")
+                                .frame(width: 48, height: 48)
+                                .background(.white.opacity(0.18), in: Circle())
+                        }
+                        .accessibilityLabel(callService.isMuted ? "マイクをオン" : "マイクをミュート")
+
+                        Button(role: .destructive) {
+                            endCall()
+                        } label: {
+                            Image(systemName: "phone.down.fill")
+                                .frame(width: 56, height: 56)
+                                .background(.red, in: Circle())
+                        }
+                        .accessibilityLabel("通話を終了")
+                    }
+                    .foregroundStyle(.white)
+                }
+                .padding(.vertical, 20)
+            }
+        }
+        .interactiveDismissDisabled()
+        .task(id: store.activeCall?.status) {
+            let activeInvite = store.activeCall ?? stableInvite
+            guard activeInvite.status == "accepted", !hasStartedConnection else { return }
+            guard let userID = store.cloudProfile?.id else { return }
+            stableInvite = activeInvite
+            hasStartedConnection = true
+            await callService.connect(invite: activeInvite, localUserID: userID)
+        }
+        .onDisappear {
+            Task { await callService.end() }
+        }
+    }
+
+    private var callStatusText: String {
+        switch callService.state {
+        case .idle: return "通話を準備中"
+        case .subscribing: return "安全な通話チャンネルに接続しています"
+        case .waitingForPeer: return "相手の接続を待っています"
+        case .negotiating: return "通話の接続情報を交換しています"
+        case .connectingMedia: return "映像と音声を接続しています"
+        case .connected: return "接続中"
+        case .failed(let message): return message
+        }
+    }
+
+    private var isConnecting: Bool {
+        switch callService.state {
+        case .subscribing, .waitingForPeer, .negotiating, .connectingMedia:
+            true
+        default:
+            false
+        }
+    }
+
+    private func retryCall() {
+        guard case .failed = callService.state else { return }
+        Task {
+            guard let userID = store.cloudProfile?.id else { return }
+            await callService.reconnect(invite: stableInvite, localUserID: userID)
+        }
+    }
+
+    private func endCall() {
+        Task {
+            await callService.end()
+            await store.endCall()
+        }
+    }
+}
+
+private struct WebRTCVideoView: UIViewRepresentable {
+    let track: RTCVideoTrack
+    var mirrored = false
+
+    func makeUIView(context: Context) -> RTCMTLVideoView {
+        let view = RTCMTLVideoView()
+        view.videoContentMode = .scaleAspectFill
+        track.add(view)
+        context.coordinator.track = track
+        return view
+    }
+
+    func updateUIView(_ view: RTCMTLVideoView, context: Context) {
+        if context.coordinator.track !== track {
+            context.coordinator.track?.remove(view)
+            track.add(view)
+            context.coordinator.track = track
+        }
+        view.transform = mirrored ? CGAffineTransform(scaleX: -1, y: 1) : .identity
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    static func dismantleUIView(_ view: RTCMTLVideoView, coordinator: Coordinator) {
+        coordinator.track?.remove(view)
+    }
+
+    final class Coordinator {
+        var track: RTCVideoTrack?
+    }
+}
+
+private struct HomeHeader: View {
+    let zoomNamespace: Namespace.ID
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Study-Lapse")
+                .font(.title3.weight(.bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .layoutPriority(1)
+
+            Spacer()
+
+            NavigationLink {
+                NotificationsDestinationScreen()
+                    .navigationTransition(.zoom(sourceID: HomeDestination.notifications, in: zoomNamespace))
+            } label: {
+                HomeHeaderIcon(systemImage: "bell", accessibilityLabel: "通知")
+                    .matchedTransitionSource(id: HomeDestination.notifications, in: zoomNamespace)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                CalendarDestinationScreen()
+                    .navigationTransition(.zoom(sourceID: HomeDestination.calendar, in: zoomNamespace))
+            } label: {
+                HomeHeaderIcon(systemImage: "calendar", accessibilityLabel: "カレンダー")
+                    .matchedTransitionSource(id: HomeDestination.calendar, in: zoomNamespace)
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                ProfileDestinationScreen()
+                    .navigationTransition(.zoom(sourceID: HomeDestination.profile, in: zoomNamespace))
+            } label: {
+                HomeHeaderIcon(systemImage: "person", accessibilityLabel: "マイページ")
+                    .matchedTransitionSource(id: HomeDestination.profile, in: zoomNamespace)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
+        .background(.regularMaterial)
+    }
+}
+
+private struct HomeHeaderIcon: View {
+    let systemImage: String
+    let accessibilityLabel: String
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .imageScale(.medium)
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.black.opacity(0.75))
+            .frame(width: 40, height: 40)
+            .background(StudyTheme.controlBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct DestinationCheckButton: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Button {
+            dismiss()
+        } label: {
+            Image(systemName: "checkmark")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.black)
+                .frame(width: 52, height: 52)
+                .background(Color.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .accessibilityLabel("閉じる")
+    }
+}
+
+private struct DestinationHeader: View {
+    let title: String
+    var subtitle: String? = nil
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.black)
+
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 15, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.black.opacity(0.58))
+                }
+            }
+
+            Spacer()
+
+            DestinationCheckButton()
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
+        .background(.regularMaterial)
+    }
+}
+
+private struct CalendarDestinationScreen: View {
+    var body: some View {
+        ZStack(alignment: .top) {
+            CalendarScreen(scrollToInitialPositionTrigger: 0)
+                .padding(.top, 94)
+
+            DestinationHeader(
+                title: "カレンダー",
+                subtitle: Date.now.formatted(.dateTime.year().month())
+            )
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+    }
+}
+
+private struct ProfileDestinationScreen: View {
+    var body: some View {
+        ZStack(alignment: .top) {
+            ProfileScreen()
+                .padding(.top, 68)
+
+            DestinationHeader(title: "マイページ")
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+    }
+}
+
+private struct NotificationsDestinationScreen: View {
+    var body: some View {
+        ZStack(alignment: .top) {
+            ContentUnavailableView(
+                "通知はありません",
+                systemImage: "bell",
+                description: Text("勉強の記録やフレンドからの通知がここに表示されます。")
+            )
+            .padding(.top, 68)
+
+            DestinationHeader(title: "通知")
+        }
+        .toolbar(.hidden, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
     }
 }
 
 private struct CalendarScreen: View {
+    @Environment(StudyStore.self) private var store
     let scrollToInitialPositionTrigger: Int
-    @State private var selectedDate = Date()
-    @State private var presentedDate: Date?
-    @State private var hasScrolledToInitialMonth = false
-    private let weekLabels = ["日", "月", "火", "水", "木", "金", "土"]
-    private let baseMonth = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
+    @State private var presentedDate: CalendarDateSelection?
+    @State private var selectedSession: StudySession?
+    @State private var memories: [ScrollCalendarMemory] = []
 
-    private var scrollMonths: [Date] {
-        CalendarMonthBuilder.months(around: baseMonth, pastCount: 120, futureCount: 120)
+    private var memoryTaskID: String {
+        store.sessions
+            .map { "\($0.id.uuidString)-\($0.recordingFileName ?? "none")-\($0.remoteVideoPath ?? "none")" }
+            .joined(separator: "|")
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 14) {
-                        Text(baseMonth.yearTitle)
-                            .font(.system(size: 18, weight: .semibold, design: .rounded))
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 14)
-                            .background(Color.white.opacity(0.9), in: Capsule())
-
-                        Spacer()
-                    }
-                    .padding(.top, 4)
-
-                    HStack(spacing: 0) {
-                        ForEach(Array(weekLabels.enumerated()), id: \.offset) { index, label in
-                            Text(label)
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
-                                .foregroundStyle(index == 0 || index == 6 ? Color.black.opacity(0.42) : Color.black.opacity(0.82))
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                    .padding(.bottom, 6)
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(Color.black.opacity(0.08))
-                            .frame(height: 1)
-                    }
-
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(scrollMonths, id: \.self) { month in
-                            CalendarMonthSection(
-                                month: month,
-                                selectedDate: $selectedDate,
-                                presentedDate: $presentedDate
-                            )
-                            .id(month)
-                        }
-                    }
+        ScrollCalendarView(
+            memories: memories,
+            calendar: Calendar.studyCalendar,
+            initialMode: .calendar,
+            videoPlaybackConfiguration: .init(
+                maxSimultaneousMemoryVideos: 4,
+                maxSimultaneousCalendarVideos: 2
+            ),
+            onSelectMemory: { memory in
+                guard let session = store.sessions.first(where: { $0.id == memory.id }),
+                      store.recordingURL(for: session) != nil else {
+                    presentedDate = CalendarDateSelection(date: memory.date)
+                    return
                 }
-                .padding(.horizontal, 8)
-                .padding(.top, 8)
-                .padding(.bottom, 18)
+                selectedSession = session
+            },
+            onSelectDate: { date in
+                guard selectedSession == nil else { return }
+                presentedDate = CalendarDateSelection(date: date)
             }
-            .task {
-                guard !hasScrolledToInitialMonth else { return }
-                hasScrolledToInitialMonth = true
-                proxy.scrollTo(baseMonth, anchor: .top)
-            }
-            .onChange(of: scrollToInitialPositionTrigger) { _, _ in
-                proxy.scrollTo(baseMonth, anchor: .top)
+        )
+        .id(scrollToInitialPositionTrigger)
+        .background(Color.white)
+        .ignoresSafeArea(edges: .bottom)
+        .task(id: memoryTaskID) {
+            await loadCalendarMemories()
+        }
+        .sheet(item: $presentedDate) { selection in
+            CalendarDayDetailSheet(date: selection.date)
+                .presentationDetents([.fraction(0.72), .large])
+                .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(item: $selectedSession) { session in
+            if let recordingURL = store.recordingURL(for: session) {
+                VideoPlaybackSheet(session: session, videoURL: recordingURL)
             }
         }
-        .sheet(
-            isPresented: Binding(
-                get: { presentedDate != nil },
-                set: { isPresented in
-                    if !isPresented {
-                        presentedDate = nil
-                    }
-                }
+    }
+
+    @MainActor
+    private func loadCalendarMemories() async {
+        let sourceSessions = store.sessions
+            .filter { store.recordingURL(for: $0) != nil }
+            .sorted { $0.startedAt < $1.startedAt }
+
+        var loadedMemories: [ScrollCalendarMemory] = []
+        for session in sourceSessions {
+            if Task.isCancelled { return }
+
+            let image = await VideoThumbnailGenerator.generate(
+                url: store.recordingURL(for: session),
+                cropAspectRatio: StudyMediaLayout.calendarCellThumbnailAspectRatio
             )
-        ) {
-            if let presentedDate {
-                CalendarDayDetailSheet(date: presentedDate)
-                    .presentationDetents([.fraction(0.72), .large])
-                    .presentationDragIndicator(.visible)
-            }
+            loadedMemories.append(
+                ScrollCalendarMemory(
+                    id: session.id,
+                    date: session.startedAt,
+                    image: image,
+                    videoURL: store.recordingURL(for: session)
+                )
+            )
         }
+
+        memories = loadedMemories
+    }
+}
+
+private struct CalendarDateSelection: Identifiable {
+    let id: Date
+    let date: Date
+
+    init(date: Date) {
+        self.id = date
+        self.date = date
     }
 }
 
 private struct FocusSessionScreen: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
     @ObservedObject var cameraRecorder: CameraRecorder
     let openStartSheet: () -> Void
     @State private var finalMemo = ""
     @State private var pendingEndAfterRecording = false
     @State private var isShowingFinishSheet = false
+    @State private var isFinishingSession = false
 
     var body: some View {
         Group {
@@ -335,8 +808,8 @@ private struct FocusSessionScreen: View {
         .sheet(isPresented: $isShowingFinishSheet) {
             FinishStudySheet(
                 memo: $finalMemo,
+                isSaving: $isFinishingSession,
                 saveAction: {
-                    isShowingFinishSheet = false
                     finishCurrentSession()
                 },
                 cancelAction: {
@@ -361,7 +834,10 @@ private struct FocusSessionScreen: View {
     }
 
     private func finishCurrentSession() {
-        if cameraRecorder.isRecording {
+        guard !isFinishingSession else { return }
+        isFinishingSession = true
+
+        if store.activeSession?.mode == .solo {
             pendingEndAfterRecording = true
             stopRecordingAndStore()
         } else {
@@ -378,7 +854,10 @@ private struct FocusSessionScreen: View {
                     finishSession()
                 }
             case .failure:
+                // The camera can finish asynchronously before the UI receives its state update.
+                // Do not leave the study flow stuck; the study log can still be saved without media.
                 pendingEndAfterRecording = false
+                finishSession()
             }
         }
     }
@@ -388,83 +867,117 @@ private struct FocusSessionScreen: View {
         store.endActiveSession(updatedMemo: memo.isEmpty ? nil : memo)
         finalMemo = ""
         pendingEndAfterRecording = false
+        isFinishingSession = false
+        isShowingFinishSheet = false
     }
 
 }
 
 private struct FriendsScreen: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
+    @State private var friendCode = ""
 
     var body: some View {
         ScrollView(showsIndicators: false) {
-            VStack(spacing: 16) {
-                Text("フレンド")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .padding(.top, 18)
+            VStack(alignment: .leading, spacing: 18) {
+                Text("フレンド管理")
+                    .font(.system(size: 28, weight: .bold, design: .rounded))
 
-                HStack(spacing: 40) {
-                    VStack(spacing: 8) {
-                        Text("フレンド")
-                            .font(.system(size: 18, weight: .bold, design: .rounded))
-                        Capsule()
-                            .fill(Color(red: 0.97, green: 0.47, blue: 0.62))
-                            .frame(width: 92, height: 3)
-                    }
-                    Text("グループ")
-                        .font(.system(size: 18, weight: .medium, design: .rounded))
-                        .foregroundStyle(.secondary)
-                }
-
-                FriendsNowStudyingCard()
-
-                VStack(spacing: 0) {
-                    ForEach(store.friends) { friend in
-                        FriendRow(friend: friend)
-                        if friend.id != store.friends.last?.id {
-                            Divider().padding(.leading, 76)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("招待コードで追加")
+                        .font(.headline)
+                    TextField("招待コード", text: $friendCode)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                    Button("フレンド申請を送る") {
+                        Task {
+                            _ = await store.sendFriendRequest(friendCode: friendCode)
+                            friendCode = ""
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(red: 0.97, green: 0.47, blue: 0.62))
+                    .disabled(friendCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                .padding(16)
                 .cardStyle()
 
-                Spacer(minLength: 24)
+                if !store.friendRequests.isEmpty {
+                    Text("届いた申請")
+                        .font(.headline)
+                    ForEach(store.friendRequests) { request in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(request.sender?.displayName ?? "フレンド申請")
+                                    .font(.headline)
+                                Text(request.sender?.grade ?? "")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("拒否") { Task { await store.respondToFriendRequest(request, accept: false) } }
+                                .buttonStyle(.bordered)
+                            Button("承認") { Task { await store.respondToFriendRequest(request, accept: true) } }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color(red: 0.97, green: 0.47, blue: 0.62))
+                        }
+                        .padding(16)
+                        .cardStyle()
+                    }
+                }
+
+                Text("フレンド")
+                    .font(.headline)
+                if store.friends.isEmpty {
+                    ContentUnavailableView("まだフレンドはいません", systemImage: "person.2", description: Text("招待コードを入力して申請を送りましょう。"))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(store.friends) { friend in
+                            FriendRow(friend: friend)
+                            if friend.id != store.friends.last?.id { Divider().padding(.leading, 76) }
+                        }
+                    }
+                    .cardStyle()
+                }
+
+                if let message = store.friendOperationMessage {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(.horizontal, 22)
         }
+        .task { await store.refreshFriendData() }
+        .refreshable { await store.refreshFriendData() }
     }
 }
 
 private struct ProfileScreen: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
+    @State private var displayName = ""
+    @State private var grade = "高校3年生"
+    @State private var isEditingProfile = false
 
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 18) {
-                Text("マイページ")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
-                    .padding(.top, 18)
-
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.86, green: 0.77, blue: 0.68), Color(red: 0.51, green: 0.41, blue: 0.34)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
+                ProfileAvatar(emoji: store.cloudProfile?.avatarEmoji ?? ProfileAvatarEmoji.defaultValue)
                     .frame(width: 104, height: 104)
-                    .overlay(
-                        Text("あい")
-                            .font(.system(size: 30, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                    )
 
                 VStack(spacing: 4) {
-                    Text("あい")
+                    Text(store.cloudProfile?.displayName ?? "あい")
                         .font(.system(size: 28, weight: .bold, design: .rounded))
-                    Text("高校3年生")
+                    Text(store.cloudProfile?.grade ?? "高校3年生")
                         .font(.system(size: 16, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
+                }
+
+                if store.cloudProfile != nil {
+                    Button("プロフィールを編集") { isEditingProfile = true }
+                        .buttonStyle(.bordered)
                 }
 
                 HStack(spacing: 14) {
@@ -473,6 +986,34 @@ private struct ProfileScreen: View {
                 }
 
                 ProfileStreakSection(snapshot: store.streakSnapshot)
+
+                CloudAccountSection(displayName: $displayName, grade: $grade)
+
+                if let profile = store.cloudProfile {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("あなたの招待コード")
+                                    .font(.headline)
+                                Text(profile.friendCode)
+                                    .font(.system(size: 20, weight: .bold, design: .monospaced))
+                            }
+                            Spacer()
+                            Button("コピー") { UIPasteboard.general.string = profile.friendCode }
+                                .buttonStyle(.bordered)
+                        }
+                        NavigationLink {
+                            FriendsScreen()
+                        } label: {
+                            Label("フレンドを管理", systemImage: "person.2.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.97, green: 0.47, blue: 0.62))
+                    }
+                    .padding(16)
+                    .cardStyle()
+                }
 
                 VStack(spacing: 0) {
                     ProfileRow(icon: "book.closed", title: "記録した科目", value: "\(Set(store.sessions.map(\.subject)).count)教科")
@@ -486,12 +1027,175 @@ private struct ProfileScreen: View {
             .padding(.horizontal, 22)
             .padding(.bottom, 36)
         }
+        .task { await store.refreshFriendData() }
+        .sheet(isPresented: $isEditingProfile) {
+            ProfileEditorSheet(
+                displayName: store.cloudProfile?.displayName ?? "",
+                grade: store.cloudProfile?.grade ?? "",
+                avatarEmoji: store.cloudProfile?.avatarEmoji ?? ProfileAvatarEmoji.defaultValue
+            )
+        }
+    }
+}
+
+private struct ProfileAvatar: View {
+    let emoji: String
+
+    var body: some View {
+        GeometryReader { proxy in
+            Circle()
+                .fill(LinearGradient(colors: [.pink.opacity(0.75), .orange.opacity(0.7)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .overlay {
+                    Text(ProfileAvatarEmoji.normalized(emoji))
+                        .font(.system(size: max(18, proxy.size.width * 0.58)))
+                }
+        }
+        .aspectRatio(1, contentMode: .fit)
+    }
+}
+
+private struct ProfileEditorSheet: View {
+    @Environment(StudyStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @State private var displayName: String
+    @State private var grade: String
+    @State private var avatarEmoji: String
+
+    init(displayName: String, grade: String, avatarEmoji: String) {
+        _displayName = State(initialValue: displayName)
+        _grade = State(initialValue: grade)
+        _avatarEmoji = State(initialValue: ProfileAvatarEmoji.normalized(avatarEmoji))
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("アイコン") {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 10) {
+                        ForEach(ProfileAvatarEmoji.choices, id: \.self) { emoji in
+                            Button {
+                                avatarEmoji = emoji
+                            } label: {
+                                Text(emoji)
+                                    .font(.system(size: 28))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        avatarEmoji == emoji ? Color.pink.opacity(0.18) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(emoji)を選択")
+                        }
+                    }
+                }
+                TextField("表示名", text: $displayName)
+                TextField("学年", text: $grade)
+            }
+            .navigationTitle("プロフィールを編集")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        Task {
+                            await store.updateCloudProfile(displayName: displayName, grade: grade, avatarEmoji: avatarEmoji)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct CloudAccountSection: View {
+    @Environment(StudyStore.self) private var store
+    @Binding var displayName: String
+    @Binding var grade: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let profile = store.cloudProfile {
+                Label("Supabase と同期中", systemImage: "checkmark.icloud.fill")
+                    .font(.system(size: 15, weight: .bold, design: .rounded))
+                    .foregroundStyle(Color(red: 0.18, green: 0.50, blue: 0.37))
+                Text("招待コード  \(profile.friendCode)")
+                    .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                Text("記録と動画はこのアカウントに同期されています。")
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+            } else if store.requiresCloudProfileSetup {
+                Text("フレンド機能のプロフィール")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                TextField("表示名", text: $displayName)
+                    .textFieldStyle(.roundedBorder)
+                TextField("学年", text: $grade)
+                    .textFieldStyle(.roundedBorder)
+                Button("プロフィールを作成") {
+                    Task { await store.createCloudProfile(displayName: displayName, grade: grade) }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.97, green: 0.47, blue: 0.62))
+            } else {
+                Text("フレンド機能を使う")
+                    .font(.system(size: 17, weight: .bold, design: .rounded))
+                Text("一人での勉強は端末内だけで記録できます。友達との共有を始めるときだけ、Apple ID で同期を有効にします。")
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(.secondary)
+                SignInWithAppleButton(.signIn) { _ in
+                } onCompletion: { result in
+                    guard case let .success(authorization) = result,
+                          let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                          let tokenData = credential.identityToken,
+                          let token = String(data: tokenData, encoding: .utf8) else {
+                        return
+                    }
+                    Task { await store.authenticateCloudAccount(idToken: token) }
+                }
+                .signInWithAppleButtonStyle(.black)
+                .frame(height: 48)
+            }
+
+            if let error = store.cloudErrorMessage {
+                Text(error)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.red)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .cardStyle()
+    }
+}
+
+private struct StudyFlowSheet: View {
+    @Environment(StudyStore.self) private var store
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var cameraRecorder: CameraRecorder
+
+    var body: some View {
+        Group {
+            if store.activeSession == nil {
+                StartStudySheet()
+            } else {
+                FocusSessionScreen(
+                    cameraRecorder: cameraRecorder,
+                    openStartSheet: {}
+                )
+            }
+        }
+        .onChange(of: store.activeSession?.id) { oldValue, newValue in
+            if oldValue != nil && newValue == nil {
+                dismiss()
+            }
+        }
     }
 }
 
 private struct StartStudySheet: View {
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
 
     @State private var subject = "数学"
     @State private var memo = ""
@@ -579,15 +1283,12 @@ private struct StartStudySheet: View {
                     }
 
                     Button {
-                        let didStart = store.startSession(
+                        guard store.startSession(
                             subject: subject,
                             memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
                             mode: mode,
                             friendName: friendName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        )
-                        if didStart {
-                            dismiss()
-                        }
+                        ) else { return }
                     } label: {
                         Text(store.hasActiveSession ? "勉強中のセッションを終了してください" : "この内容で勉強を始める")
                             .font(.system(size: 18, weight: .bold, design: .rounded))
@@ -624,7 +1325,7 @@ private struct StartStudySheet: View {
 }
 
 private struct SelectedDaySummary: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
     let date: Date
 
     var body: some View {
@@ -679,7 +1380,7 @@ private struct CalendarDayDetailSheet: View {
 }
 
 private struct FriendsNowStudyingCard: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -724,65 +1425,13 @@ private struct FriendsNowStudyingCard: View {
     }
 }
 
-private struct FloatingTabBar: View {
-    @Binding var selectedTab: AppTab
-    let calendarRetapped: () -> Void
-    let startTapped: () -> Void
-
-    var body: some View {
-        HStack(spacing: 0) {
-            ForEach(AppTab.allCases, id: \.self) { tab in
-                Button {
-                    if tab == .focus {
-                        startTapped()
-                    } else if tab == .calendar && selectedTab == .calendar {
-                        calendarRetapped()
-                    } else {
-                        selectedTab = tab
-                    }
-                } label: {
-                    VStack {
-                        if tab == .focus {
-                            Circle()
-                                .fill(Color(red: 0.97, green: 0.47, blue: 0.62))
-                                .frame(width: 58, height: 58)
-                                .overlay(
-                                    Image(systemName: tab.icon)
-                                        .font(.title2.weight(.bold))
-                                        .foregroundStyle(.white)
-                                )
-                                .offset(y: -22)
-                        } else {
-                            Image(systemName: tab.icon)
-                                .font(.system(size: 22, weight: .semibold))
-                                .foregroundStyle(selectedTab == tab ? Color(red: 0.97, green: 0.47, blue: 0.62) : .secondary)
-                        }
-
-                        Text(tab.rawValue)
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .foregroundStyle(selectedTab == tab ? Color(red: 0.97, green: 0.47, blue: 0.62) : .secondary)
-                            .offset(y: tab == .focus ? -18 : 0)
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-            }
-        }
-        .frame(maxHeight: 55) // 下の高さを変更できるよ
-        .background {
-            Rectangle()
-                .fill(Color.white)
-                .ignoresSafeArea(edges: .bottom)
-        }
-    }
-}
-
 private struct AppBackground: View {
     var body: some View {
         LinearGradient(
             colors: [
-                Color(red: 0.99, green: 0.97, blue: 0.94),
-                Color(red: 1.0, green: 0.99, blue: 0.98),
-                Color(red: 0.98, green: 0.95, blue: 0.93)
+                StudyTheme.pageTop,
+                StudyTheme.pageMiddle,
+                StudyTheme.pageBottom
             ],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
@@ -886,7 +1535,7 @@ private struct StreakCard: View {
 }
 
 private struct LogRow: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
     let session: StudySession
     @State private var isShowingPlayer = false
 
@@ -1092,65 +1741,70 @@ private struct SoloFocusCaptureScreen: View {
     let finishTapped: () -> Void
 
     var body: some View {
-        GeometryReader { _ in
-            ZStack(alignment: .topLeading) {
-                SoloFocusCameraStage(recorder: recorder)
+        ZStack(alignment: .bottom) {
+            AppBackground()
+                .ignoresSafeArea()
 
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(alignment: .top, spacing: 22) {
-                        Text(activeSession.subject)
-                            .font(.system(size: 23, weight: .medium, design: .rounded))
-                            .foregroundStyle(.black)
-                            .lineLimit(2)
+            VStack(spacing: 0) {
+                HStack(alignment: .center, spacing: 14) {
+                    Text(activeSession.subject)
+                        .font(.system(size: 18, weight: .medium, design: .rounded))
+                        .foregroundStyle(.black)
+                        .lineLimit(1)
 
-                        LiveTimerText(startedAt: activeSession.startedAt, fontSize: 23)
-                            .foregroundStyle(.black)
+                    LiveTimerText(startedAt: activeSession.startedAt, fontSize: 18)
+                        .foregroundStyle(.black)
 
-                        Spacer(minLength: 0)
+                    Spacer(minLength: 0)
 
-                        if recorder.accessState == .granted {
-                            Button {
-                                recorder.switchCamera()
-                            } label: {
-                                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(.black.opacity(0.78))
-                                    .frame(width: 38, height: 38)
-                                    .background(Color.white.opacity(0.78), in: Circle())
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(Color.white.opacity(0.42))
-
-                    Spacer()
-                }
-
-                VStack {
-                    Spacer()
-
-                    HStack {
+                    if recorder.accessState == .granted {
                         Button {
-                            finishTapped()
+                            recorder.switchCamera()
                         } label: {
-                            Text("終了する")
-                                .font(.system(size: 28, weight: .bold, design: .rounded))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 26)
-                                .padding(.vertical, 16)
-                                .background(Color(red: 0.97, green: 0.47, blue: 0.62), in: Capsule())
+                            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.black.opacity(0.78))
+                                .frame(width: 38, height: 38)
+                                .background(Color.white.opacity(0.78), in: Circle())
                         }
-
-                        Spacer()
+                        .disabled(recorder.isRecording)
+                        .opacity(recorder.isRecording ? 0.35 : 1.0)
+                        .accessibilityHint(recorder.isRecording
+                            ? "録画を終了してから切り替えできます"
+                            : "録画開始前にカメラを切り替えます")
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 14)
                 }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity)
+                .background(StudyTheme.pageMiddle)
+
+                SoloFocusCameraStage(recorder: recorder)
+                    .frame(maxWidth: .infinity)
+                    .aspectRatio(StudyMediaLayout.videoAspectRatio, contentMode: .fit)
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 12)
+            .safeAreaPadding(.top)
             .padding(.bottom, 86)
+
+            HStack {
+                Button {
+                    finishTapped()
+                } label: {
+                    Text("終了する")
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 16)
+                        .background(Color(red: 0.97, green: 0.47, blue: 0.62), in: Capsule())
+                }
+
+                Spacer()
+            }
+            .padding(.horizontal, 30)
+            .padding(.bottom, 18)
         }
     }
 }
@@ -1247,6 +1901,7 @@ private struct SoloFocusCameraStage: View {
 
 private struct FinishStudySheet: View {
     @Binding var memo: String
+    @Binding var isSaving: Bool
     let saveAction: () -> Void
     let cancelAction: () -> Void
 
@@ -1271,15 +1926,24 @@ private struct FinishStudySheet: View {
                 Button("戻る") {
                     cancelAction()
                 }
+                .disabled(isSaving)
                 .font(.system(size: 16, weight: .bold, design: .rounded))
                 .foregroundStyle(.black.opacity(0.72))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 14)
                 .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-                Button("保存して終了") {
+                Button {
                     saveAction()
+                } label: {
+                    if isSaving {
+                        ProgressView()
+                            .tint(.white)
+                    } else {
+                        Text("保存して終了")
+                    }
                 }
+                .disabled(isSaving)
                 .font(.system(size: 16, weight: .bold, design: .rounded))
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
@@ -1372,7 +2036,7 @@ private struct CalendarMonthSection: View {
 }
 
 private struct CalendarCell: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
     let date: Date
     let month: Date
     let isSelected: Bool
@@ -1388,7 +2052,7 @@ private struct CalendarCell: View {
     }
 
     private var latestRecordedSession: StudySession? {
-        sessions.first { $0.recordingFileName != nil }
+        sessions.first { store.recordingURL(for: $0) != nil }
     }
 
     var body: some View {
@@ -1462,7 +2126,7 @@ private struct CalendarCell: View {
 }
 
 private struct CalendarWeekRow: View {
-    @EnvironmentObject private var store: StudyStore
+    @Environment(StudyStore.self) private var store
     let days: [Date]
     let month: Date
     @Binding var selectedDate: Date
@@ -1548,14 +2212,8 @@ private struct FriendRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Circle()
-                .fill(friend.accent)
+            ProfileAvatar(emoji: friend.avatarEmoji)
                 .frame(width: 52, height: 52)
-                .overlay(
-                    Text(String(friend.name.prefix(1)))
-                        .font(.system(size: 22, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                )
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(friend.name)
@@ -2018,9 +2676,8 @@ private enum VideoThumbnailGenerator {
             generator.maximumSize = CGSize(width: 900, height: 900)
 
             do {
-                let cgImage = try generator.copyCGImage(
-                    at: CMTime(seconds: midpoint, preferredTimescale: 600),
-                    actualTime: nil
+                let (cgImage, _) = try await generator.image(
+                    at: CMTime(seconds: midpoint, preferredTimescale: 600)
                 )
                 let image = UIImage(cgImage: cgImage)
                 return cropAspectRatio.map { cropToAspectRatio(image: image, aspectRatio: $0) } ?? image
@@ -2301,6 +2958,6 @@ struct ContentView_Previews: PreviewProvider {
 
     static var previews: some View {
         ContentView()
-            .environmentObject(previewStore)
+            .environment(previewStore)
     }
 }

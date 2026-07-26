@@ -125,6 +125,13 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
+            guard !self.movieOutput.isRecording else {
+                self.publish { recorder in
+                    recorder.errorMessage = "録画中はカメラを切り替えられません。"
+                }
+                return
+            }
+
             do {
                 try self.configureSessionIfNeededLocked()
                 try self.switchCameraLocked()
@@ -276,12 +283,24 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
                     completion?(.success(exportURL))
                 }
             } catch {
-                try? FileManager.default.removeItem(at: sourceURL)
+                // Keep a playable fallback when timelapse composition fails on-device.
+                let fallbackURL = Self.makeFinalOutputURL()
+                do {
+                    try? FileManager.default.removeItem(at: fallbackURL)
+                    try FileManager.default.moveItem(at: sourceURL, to: fallbackURL)
 
-                self.publish { recorder in
-                    recorder.isRecording = false
-                    recorder.errorMessage = error.localizedDescription
-                    completion?(.failure(error))
+                    self.publish { recorder in
+                        recorder.isRecording = false
+                        recorder.latestRecordingURL = fallbackURL
+                        recorder.errorMessage = error.localizedDescription
+                        completion?(.success(fallbackURL))
+                    }
+                } catch {
+                    self.publish { recorder in
+                        recorder.isRecording = false
+                        recorder.errorMessage = error.localizedDescription
+                        completion?(.failure(error))
+                    }
                 }
             }
         }
