@@ -2004,7 +2004,7 @@ private enum DemoDataSeeder {
     static func makePresentationData(from sessions: [StudySession], now: Date = .now) -> PresentationData {
         let profile = CloudProfile(
             id: uuid("D2000000-0000-4000-8000-000000000001"),
-            displayName: "はるか",
+            displayName: "みゆ",
             grade: "高校3年生",
             friendCode: "DEMO2026",
             avatarEmoji: "✍️",
