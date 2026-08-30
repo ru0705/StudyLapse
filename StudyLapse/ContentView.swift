@@ -15,7 +15,6 @@ import Photos
 import AuthenticationServices
 import WebRTC
 import Charts
-import UniformTypeIdentifiers
 
 struct ContentView: View {
     @Environment(StudyStore.self) private var store
@@ -300,45 +299,11 @@ private struct HomeScreen: View {
     @AppStorage("didSeeStudyStartHint") private var didSeeStudyStartHint = false
     @State private var isShowingStudyStartHint = false
     @State private var isRefreshing = false
-    @State private var isShowingDemoVideoImporter = false
-    @State private var demoVideoImportMessage: String?
 
     var body: some View {
         ZStack(alignment: .top) {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    if store.isDemoMode {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(alignment: .top, spacing: 10) {
-                                Image(systemName: "video.badge.plus")
-                                    .font(.title3.weight(.semibold))
-                                    .foregroundStyle(StudyTheme.accent)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("デモ動画を追加")
-                                        .font(.headline.weight(.bold))
-                                    Text("Filesから最大6本のタイムラプス動画を選ぶと、カレンダーとLogに表示されます。")
-                                        .font(.footnote.weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-
-                            Button {
-                                isShowingDemoVideoImporter = true
-                            } label: {
-                                Label(
-                                    store.demoVideoCount == 0 ? "動画を選択" : "動画を入れ替える（\(store.demoVideoCount)本）",
-                                    systemImage: "folder"
-                                )
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(StudyTheme.accent)
-                        }
-                        .padding(16)
-                        .cardStyle()
-                    }
-
                     if store.hasAuthenticatedCloudSession && !store.requiresCloudProfileSetup {
                         OnlineFriendsCarousel(
                             onSelect: { friend in selectedFriend = friend },
@@ -471,29 +436,6 @@ private struct HomeScreen: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .fileImporter(
-            isPresented: $isShowingDemoVideoImporter,
-            allowedContentTypes: [.movie],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case let .success(urls):
-                demoVideoImportMessage = store.importDemoVideos(from: urls)
-            case .failure:
-                demoVideoImportMessage = "動画の選択を完了できませんでした。もう一度お試しください。"
-            }
-        }
-        .alert(
-            "デモ動画",
-            isPresented: Binding(
-                get: { demoVideoImportMessage != nil },
-                set: { if !$0 { demoVideoImportMessage = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) { demoVideoImportMessage = nil }
-        } message: {
-            Text(demoVideoImportMessage ?? "")
-        }
         .task {
             if !didSeeStudyStartHint {
                 try? await Task.sleep(for: .milliseconds(700))

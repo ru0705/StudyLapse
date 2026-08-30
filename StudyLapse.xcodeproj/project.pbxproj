@@ -135,6 +135,7 @@
 				BA7A86A02FD6C752000D5AFB /* Sources */,
 				BA7A86A12FD6C752000D5AFB /* Frameworks */,
 				BA7A86A22FD6C752000D5AFB /* Resources */,
+				D0D000000000000000000001 /* Embed Demo Media */,
 			);
 			buildRules = (
 			);
@@ -203,6 +204,24 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		D0D000000000000000000001 /* Embed Demo Media */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/StudyLapse/DemoMedia",
+			);
+			name = "Embed Demo Media";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "case \"$CONFIGURATION\" in\n*-Demo)\n  destination=\"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/DemoMedia\"\n  mkdir -p \"$destination\"\n  ditto \"$SRCROOT/StudyLapse/DemoMedia\" \"$destination\"\n  ;;\nesac\n";
+		};
+/* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		BA7A86A02FD6C752000D5AFB /* Sources */ = {
@@ -452,6 +471,7 @@
 				DEVELOPMENT_TEAM = YUUQ9TWYM3;
 				ENABLE_DEBUG_DYLIB = NO;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = StudyLapse/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
@@ -487,6 +507,7 @@
 				CURRENT_PROJECT_VERSION = 2;
 				DEVELOPMENT_TEAM = YUUQ9TWYM3;
 				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = StudyLapse/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
