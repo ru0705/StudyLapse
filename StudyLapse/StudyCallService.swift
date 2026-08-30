@@ -5,6 +5,7 @@
 
 import AVFoundation
 import Combine
+import CoreImage
 import Foundation
 import os
 import Supabase
@@ -37,10 +38,48 @@ private struct StudyCallSignal: Codable {
     let sdpMLineIndex: Int32?
 }
 
+/// A durable signaling row avoids Realtime Broadcast authorization races during
+/// the short period immediately after a call is accepted.
+private struct PersistedCallSignal: Codable {
+    let id: Int64?
+    let callId: UUID
+    let senderId: UUID
+    let type: String
+    let sdp: String?
+    let candidate: String?
+    let sdpMid: String?
+    let sdpMLineIndex: Int32?
+
+    init(callID: UUID, signal: StudyCallSignal) {
+        id = nil
+        callId = callID
+        senderId = signal.senderID
+        type = signal.type.rawValue
+        sdp = signal.sdp
+        candidate = signal.candidate
+        sdpMid = signal.sdpMid
+        sdpMLineIndex = signal.sdpMLineIndex
+    }
+
+    var studyCallSignal: StudyCallSignal? {
+        guard let kind = StudyCallSignal.Kind(rawValue: type) else { return nil }
+        return .init(
+            senderID: senderId,
+            type: kind,
+            sdp: sdp,
+            candidate: candidate,
+            sdpMid: sdpMid,
+            sdpMLineIndex: sdpMLineIndex
+        )
+    }
+}
+
 @MainActor
 final class StudyCallService: NSObject, ObservableObject {
     @Published private(set) var state: StudyCallConnectionState = .idle
     @Published var isMuted = false
+    @Published private(set) var cameraPosition: AVCaptureDevice.Position = .front
+    @Published private(set) var isSwitchingCamera = false
 
     let localVideoTrack: RTCVideoTrack
     @Published private(set) var remoteVideoTrack: RTCVideoTrack
@@ -49,9 +88,11 @@ final class StudyCallService: NSObject, ObservableObject {
     private let localAudioTrack: RTCAudioTrack
     private let videoSource: RTCVideoSource
     private let videoCapturer: RTCCameraVideoCapturer
+    private let timelapseRecorder = CallTimelapseRecorder()
+    private var isTimelapseRendererAttached = false
     private var peerConnection: RTCPeerConnection?
-    private var channel: RealtimeChannelV2?
-    private var signalTask: Task<Void, Never>?
+    private var signalPollingTask: Task<Void, Never>?
+    private var lastReceivedSignalID: Int64 = 0
     private var readyRetryTask: Task<Void, Never>?
     private var connectionTimeoutTask: Task<Void, Never>?
     private var callID: UUID?
@@ -78,7 +119,7 @@ final class StudyCallService: NSObject, ObservableObject {
     }
 
     deinit {
-        signalTask?.cancel()
+        signalPollingTask?.cancel()
         readyRetryTask?.cancel()
         connectionTimeoutTask?.cancel()
         RTCShutdownInternalTracer()
@@ -127,15 +168,56 @@ final class StudyCallService: NSObject, ObservableObject {
         localAudioTrack.isEnabled = !isMuted
     }
 
+    func switchCamera() {
+        guard !isSwitchingCamera else { return }
+        let nextPosition: AVCaptureDevice.Position = cameraPosition == .front ? .back : .front
+        guard let device = RTCCameraVideoCapturer.captureDevices().first(where: { $0.position == nextPosition }),
+              let format = preferredCameraFormat(for: device) else {
+            return
+        }
+
+        isSwitchingCamera = true
+        videoCapturer.stopCapture { [weak self] in
+            guard let self else { return }
+            self.videoCapturer.startCapture(with: device, format: format, fps: 24) { [weak self] _ in
+                guard let self else { return }
+                self.cameraPosition = nextPosition
+                self.isSwitchingCamera = false
+            }
+        }
+    }
+
     func end() async {
+        detachTimelapseRecorder()
         await teardown(resetState: true)
+    }
+
+    /// Records only frames produced by this device's local WebRTC camera track.
+    /// The remote participant's track is never added to this recorder.
+    func startTimelapseRecording() {
+        guard !isTimelapseRendererAttached else { return }
+        timelapseRecorder.start()
+        localVideoTrack.add(timelapseRecorder)
+        isTimelapseRendererAttached = true
+    }
+
+    func stopTimelapseRecording(completion: @escaping (Result<URL, Error>) -> Void) {
+        detachTimelapseRecorder()
+        timelapseRecorder.stop(completion: completion)
+    }
+
+    private func detachTimelapseRecorder() {
+        guard isTimelapseRendererAttached else { return }
+        localVideoTrack.remove(timelapseRecorder)
+        isTimelapseRendererAttached = false
     }
 
     private func teardown(resetState: Bool) async {
         guard !isTearingDown else { return }
         isTearingDown = true
-        signalTask?.cancel()
-        signalTask = nil
+        detachTimelapseRecorder()
+        signalPollingTask?.cancel()
+        signalPollingTask = nil
         readyRetryTask?.cancel()
         readyRetryTask = nil
         connectionTimeoutTask?.cancel()
@@ -143,11 +225,7 @@ final class StudyCallService: NSObject, ObservableObject {
         await videoCapturer.stopCapture()
         peerConnection?.close()
         peerConnection = nil
-        if let channel {
-            await channel.unsubscribe()
-            await SupabaseClientProvider.client.realtimeV2.removeChannel(channel)
-        }
-        channel = nil
+        lastReceivedSignalID = 0
         callID = nil
         currentInvite = nil
         localUserID = nil
@@ -201,6 +279,7 @@ final class StudyCallService: NSObject, ObservableObject {
             state = .failed("利用できるカメラが見つかりません。")
             return
         }
+        cameraPosition = device.position
         videoCapturer.startCapture(with: device, format: format, fps: 24)
     }
 
@@ -218,39 +297,42 @@ final class StudyCallService: NSObject, ObservableObject {
     private func subscribeToSignals(callID: UUID) async -> Bool {
         let client = SupabaseClientProvider.client
         do {
-            let accessToken = try await client.auth.session.accessToken
-            await client.realtimeV2.setAuth(accessToken)
+            _ = try await client.auth.session
         } catch {
             state = .failed("サインイン情報を確認できませんでした。もう一度サインインしてください。")
             return false
         }
+        startSignalPolling(callID: callID)
+        logger.info("Started durable study call signaling \(callID.uuidString.prefix(8), privacy: .public)")
+        return true
+    }
 
-        let topic = "study-call:\(callID.uuidString.lowercased())"
-        let channel = client.realtimeV2.channel(topic) {
-            $0.isPrivate = true
-            $0.broadcast.acknowledgeBroadcasts = true
-        }
-        self.channel = channel
-        signalTask = Task { [weak self, weak channel] in
-            guard let channel else { return }
-            for await payload in channel.broadcastStream(event: "signal") {
-                guard !Task.isCancelled else { return }
-                await self?.handleSignal(payload)
+    private func startSignalPolling(callID: UUID) {
+        signalPollingTask?.cancel()
+        lastReceivedSignalID = 0
+        signalPollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    let signals: [PersistedCallSignal] = try await SupabaseClientProvider.client
+                        .from("call_signals")
+                        .select()
+                        .eq("call_id", value: callID.uuidString)
+                        .gt("id", value: String(self.lastReceivedSignalID))
+                        .order("id", ascending: true)
+                        .execute()
+                        .value
+                    for signal in signals {
+                        if let id = signal.id { self.lastReceivedSignalID = max(self.lastReceivedSignalID, id) }
+                        if let decoded = signal.studyCallSignal, decoded.senderID != self.localUserID {
+                            await self.handleSignal(decoded)
+                        }
+                    }
+                } catch {
+                    self.logger.error("Failed to fetch study call signals")
+                }
+                try? await Task.sleep(for: .milliseconds(350))
             }
-        }
-        do {
-            try await channel.subscribeWithError()
-            logger.info("Subscribed to study call channel \(callID.uuidString.prefix(8), privacy: .public)")
-            return true
-        } catch {
-            logger.error("Failed to subscribe to study call channel \(callID.uuidString.prefix(8), privacy: .public)")
-            state = .failed("通話チャンネルに接続できませんでした。もう一度お試しください。")
-            signalTask?.cancel()
-            signalTask = nil
-            await channel.unsubscribe()
-            await client.realtimeV2.removeChannel(channel)
-            self.channel = nil
-            return false
         }
     }
 
@@ -268,7 +350,10 @@ final class StudyCallService: NSObject, ObservableObject {
     private func startReadyHandshake() {
         readyRetryTask?.cancel()
         readyRetryTask = Task { [weak self] in
-            for _ in 0..<6 {
+            // The two devices can finish joining the private Realtime channel at
+            // different times. Keep the handshake alive long enough for either
+            // side to receive the other's readiness signal.
+            for _ in 0..<20 {
                 guard !Task.isCancelled else { return }
                 await self?.sendReady()
                 guard !(self?.hasReceivedPeerReady ?? true) else { return }
@@ -319,16 +404,7 @@ final class StudyCallService: NSObject, ObservableObject {
         }
     }
 
-    private func handleSignal(_ payload: JSONObject) async {
-        guard let innerPayload = payload["payload"]?.objectValue else {
-            logger.error("Received malformed study call broadcast envelope")
-            return
-        }
-        guard let data = try? JSONEncoder().encode(innerPayload),
-              let signal = try? JSONDecoder().decode(StudyCallSignal.self, from: data) else {
-            logger.error("Received malformed study call signal")
-            return
-        }
+    private func handleSignal(_ signal: StudyCallSignal) async {
         guard signal.senderID != localUserID, let peerConnection else { return }
         logger.debug("Received study call signal \(signal.type.rawValue, privacy: .public)")
         do {
@@ -337,8 +413,10 @@ final class StudyCallService: NSObject, ObservableObject {
                 hasReceivedPeerReady = true
                 readyRetryTask?.cancel()
                 readyRetryTask = nil
-                // Reply even if the peer's first ready arrives before our retry task runs.
-                if !hasSentReady {
+                // The caller can subscribe after the callee's initial retry window.
+                // The callee therefore acknowledges every caller-ready signal once more,
+                // so the caller can always start the offer regardless of join order.
+                if !isCaller || !hasSentReady {
                     await sendReady()
                 }
                 await makeOfferIfReady()
@@ -394,10 +472,13 @@ final class StudyCallService: NSObject, ObservableObject {
     }
 
     private func sendSignal(_ signal: StudyCallSignal) async throws {
-        guard let channel else {
+        guard let callID else {
             throw CancellationError()
         }
-        try await channel.broadcast(event: "signal", message: signal)
+        try await SupabaseClientProvider.client
+            .from("call_signals")
+            .insert(PersistedCallSignal(callID: callID, signal: signal))
+            .execute()
         logger.debug("Sent study call signal \(signal.type.rawValue, privacy: .public)")
     }
 
@@ -455,5 +536,203 @@ extension StudyCallService: RTCPeerConnectionDelegate {
         Task { @MainActor [weak self] in
             self?.remoteVideoTrack = track
         }
+    }
+}
+
+private enum CallTimelapseRecorderError: LocalizedError {
+    case noFrames
+    case writerUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .noFrames:
+            "通話中のカメラ映像を取得できませんでした。"
+        case .writerUnavailable:
+            "タイムラプス動画の保存を開始できませんでした。"
+        }
+    }
+}
+
+/// Writes sampled frames from the local WebRTC track to one portrait movie.
+/// A fixed canvas keeps front/back camera changes in the same saved video.
+private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer {
+    private let queue = DispatchQueue(label: "app.kubota.haruka.StudyLapse.call-timelapse")
+    // Fixed 9:16 canvas with a 720px long edge and sampled frames keeps call
+    // recordings compact even during long study sessions.
+    private let outputSize = CGSize(width: 405, height: 720)
+    private let sampleInterval: TimeInterval = 0.5
+    private let frameDuration = CMTime(value: 1, timescale: 30)
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+
+    private var writer: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var outputURL: URL?
+    private var isRecording = false
+    private var didWriteFrame = false
+    private var lastSampleDate = Date.distantPast
+    private var frameIndex: Int64 = 0
+
+    func start() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.resetWriterState(removeOutput: true)
+            self.isRecording = true
+            self.lastSampleDate = .distantPast
+            self.frameIndex = 0
+        }
+    }
+
+    func stop(completion: @escaping (Result<URL, Error>) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.isRecording = false
+            guard self.didWriteFrame,
+                  let writer = self.writer,
+                  let input = self.videoInput,
+                  let outputURL = self.outputURL else {
+                self.resetWriterState(removeOutput: true)
+                DispatchQueue.main.async {
+                    completion(.failure(CallTimelapseRecorderError.noFrames))
+                }
+                return
+            }
+
+            input.markAsFinished()
+            writer.finishWriting { [weak self] in
+                let result: Result<URL, Error>
+                if writer.status == .completed {
+                    result = .success(outputURL)
+                } else {
+                    result = .failure(writer.error ?? CallTimelapseRecorderError.writerUnavailable)
+                    try? FileManager.default.removeItem(at: outputURL)
+                }
+                self?.resetWriterState(removeOutput: false)
+                DispatchQueue.main.async {
+                    completion(result)
+                }
+            }
+        }
+    }
+
+    func setSize(_ size: CGSize) {}
+
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame,
+              let cvBuffer = frame.buffer as? RTCCVPixelBuffer else {
+            return
+        }
+
+        let sourceBuffer = cvBuffer.pixelBuffer
+        let rotation = Int(frame.rotation.rawValue)
+        queue.async { [weak self] in
+            self?.append(sourceBuffer, rotation: rotation)
+        }
+    }
+
+    private func append(_ sourceBuffer: CVPixelBuffer, rotation: Int) {
+        guard isRecording, Date().timeIntervalSince(lastSampleDate) >= sampleInterval else { return }
+        guard prepareWriterIfNeeded(),
+              let input = videoInput,
+              let adaptor = pixelBufferAdaptor,
+              input.isReadyForMoreMediaData,
+              let destinationBuffer = adaptor.pixelBufferPool.flatMap({ pool in
+                  var buffer: CVPixelBuffer?
+                  return CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess ? buffer : nil
+              }) else {
+            return
+        }
+
+        var image = CIImage(cvPixelBuffer: sourceBuffer)
+        switch rotation {
+        case 90:
+            image = image.oriented(.right)
+        case 180:
+            image = image.oriented(.down)
+        case 270:
+            image = image.oriented(.left)
+        default:
+            break
+        }
+
+        let sourceExtent = image.extent
+        guard sourceExtent.width > 0, sourceExtent.height > 0 else { return }
+        let scale = max(outputSize.width / sourceExtent.width, outputSize.height / sourceExtent.height)
+        image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let translatedExtent = image.extent
+        image = image.transformed(by: CGAffineTransform(
+            translationX: (outputSize.width - translatedExtent.width) / 2 - translatedExtent.origin.x,
+            y: (outputSize.height - translatedExtent.height) / 2 - translatedExtent.origin.y
+        ))
+
+        ciContext.render(
+            image,
+            to: destinationBuffer,
+            bounds: CGRect(origin: .zero, size: outputSize),
+            colorSpace: CGColorSpaceCreateDeviceRGB()
+        )
+
+        let presentationTime = CMTimeMultiply(frameDuration, multiplier: Int32(frameIndex))
+        guard adaptor.append(destinationBuffer, withPresentationTime: presentationTime) else { return }
+        didWriteFrame = true
+        frameIndex += 1
+        lastSampleDate = Date()
+    }
+
+    private func prepareWriterIfNeeded() -> Bool {
+        if writer != nil { return true }
+
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("StudyRecordings", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory
+            .appendingPathComponent("call-timelapse-\(UUID().uuidString)")
+            .appendingPathExtension("mov")
+        try? FileManager.default.removeItem(at: url)
+
+        do {
+            let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+            let input = AVAssetWriterInput(
+                mediaType: .video,
+                outputSettings: [
+                    AVVideoCodecKey: AVVideoCodecType.h264,
+                    AVVideoWidthKey: Int(outputSize.width),
+                    AVVideoHeightKey: Int(outputSize.height),
+                    AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: 700_000]
+                ]
+            )
+            input.expectsMediaDataInRealTime = false
+            let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+                assetWriterInput: input,
+                sourcePixelBufferAttributes: [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                    kCVPixelBufferWidthKey as String: Int(outputSize.width),
+                    kCVPixelBufferHeightKey as String: Int(outputSize.height),
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+                ]
+            )
+            guard writer.canAdd(input) else { return false }
+            writer.add(input)
+            guard writer.startWriting() else { return false }
+            writer.startSession(atSourceTime: .zero)
+            self.writer = writer
+            self.videoInput = input
+            self.pixelBufferAdaptor = adaptor
+            self.outputURL = url
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func resetWriterState(removeOutput: Bool) {
+        if removeOutput, let outputURL {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+        writer = nil
+        videoInput = nil
+        pixelBufferAdaptor = nil
+        outputURL = nil
+        didWriteFrame = false
     }
 }

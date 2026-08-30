@@ -12,6 +12,40 @@ nonisolated struct CloudProfile: Codable, Sendable {
     let grade: String
     let friendCode: String
     let avatarEmoji: String
+    let avatarColor: String
+}
+
+nonisolated struct CloudStudySubject: Codable, Sendable {
+    let id: UUID
+    let userId: UUID
+    let name: String
+    let createdAt: Date
+}
+
+nonisolated struct CloudSessionLike: Codable, Sendable {
+    let sessionId: UUID
+    let userId: UUID
+}
+
+nonisolated struct CloudInAppNotification: Identifiable, Codable, Sendable {
+    let id: UUID
+    let kind: String
+    let body: String
+    let createdAt: Date
+}
+
+private nonisolated struct SessionLikePayload: Codable, Sendable {
+    let sessionId: UUID
+    let userId: UUID
+}
+
+private nonisolated struct StudySubjectPayload: Codable, Sendable {
+    let userId: UUID
+    let name: String
+}
+
+private nonisolated struct SubjectRenamePayload: Codable, Sendable {
+    let subject: String
 }
 
 nonisolated struct CloudFriendRequest: Identifiable, Codable, Sendable {
@@ -27,6 +61,7 @@ nonisolated struct CloudFriend: Identifiable, Sendable {
     let profile: CloudProfile
     let streak: CloudStreakState?
     let activeSession: CloudActiveStudySession?
+    let totalStudyTime: TimeInterval
 
     var id: UUID { profile.id }
 }
@@ -105,9 +140,14 @@ nonisolated struct CloudUserPresence: Codable, Sendable {
     let isForeground: Bool
     let lastSeenAt: Date
     let updatedAt: Date
+    let availabilityStatus: FriendStudyStatus
 
     var isOnline: Bool {
         isForeground && Date().timeIntervalSince(lastSeenAt) <= 90
+    }
+
+    var effectiveStudyStatus: FriendStudyStatus {
+        isOnline ? availabilityStatus : .offline
     }
 }
 
@@ -146,6 +186,7 @@ private nonisolated struct ProfileUpdatePayload: Codable, Sendable {
     let displayName: String
     let grade: String
     let avatarEmoji: String
+    let avatarColor: String
 }
 
 private nonisolated struct FriendshipRow: Codable, Sendable {
@@ -159,6 +200,10 @@ private nonisolated struct FriendCodeParameters: Codable, Sendable {
 private nonisolated struct FriendRequestResponseParameters: Codable, Sendable {
     let pRequestId: UUID
     let pAccept: Bool
+}
+
+private nonisolated struct RemoveFriendParameters: Codable, Sendable {
+    let pFriendUserId: UUID
 }
 
 private nonisolated struct CreateCallInviteParameters: Codable, Sendable {
@@ -180,13 +225,13 @@ private nonisolated struct UserPresencePayload: Codable, Sendable {
     let isForeground: Bool
     let lastSeenAt: Date
     let updatedAt: Date
+    let availabilityStatus: FriendStudyStatus
 }
 
 @MainActor
 final class StudyCloudRepository {
     private let client: SupabaseClient
     private let mediaBucket = "study-media"
-
     init() {
         client = SupabaseClientProvider.client
     }
@@ -199,6 +244,11 @@ final class StudyCloudRepository {
         let session = try await client.auth.signInWithIdToken(
             credentials: OpenIDConnectCredentials(provider: .apple, idToken: idToken)
         )
+        return session.user.id
+    }
+
+    func signInWithEmail(email: String, password: String) async throws -> UUID {
+        let session = try await client.auth.signIn(email: email, password: password)
         return session.user.id
     }
 
@@ -236,11 +286,12 @@ final class StudyCloudRepository {
         userID: UUID,
         displayName: String,
         grade: String,
-        avatarEmoji: String
+        avatarEmoji: String,
+        avatarColor: String
     ) async throws -> CloudProfile {
         try await client
             .from("profiles")
-            .update(ProfileUpdatePayload(displayName: displayName, grade: grade, avatarEmoji: avatarEmoji))
+            .update(ProfileUpdatePayload(displayName: displayName, grade: grade, avatarEmoji: avatarEmoji, avatarColor: avatarColor))
             .eq("id", value: userID.uuidString)
             .select()
             .single()
@@ -299,9 +350,20 @@ final class StudyCloudRepository {
             guard let profile = try await profile(for: relationship.friendUserId) else { continue }
             let streak = try await fetchStreak(for: relationship.friendUserId)
             let activeSession = try await fetchActiveSession(for: relationship.friendUserId)
-            result.append(.init(profile: profile, streak: streak, activeSession: activeSession))
+            let totalStudyTime = try await fetchTotalStudyTime(for: relationship.friendUserId)
+            result.append(.init(profile: profile, streak: streak, activeSession: activeSession, totalStudyTime: totalStudyTime))
         }
         return result.sorted { $0.profile.displayName.localizedStandardCompare($1.profile.displayName) == .orderedAscending }
+    }
+
+    func removeFriend(userID: UUID) async throws {
+        try await client
+            .rpc("remove_friend", params: RemoveFriendParameters(pFriendUserId: userID))
+            .execute()
+    }
+
+    func deleteMyAccount() async throws {
+        try await client.functions.invoke("delete-my-account")
     }
 
     func createCallInvite(calleeUserID: UUID) async throws -> CloudCallInvite {
@@ -363,7 +425,11 @@ final class StudyCloudRepository {
         }
     }
 
-    func upsertPresence(userID: UUID, isForeground: Bool) async throws {
+    func upsertPresence(
+        userID: UUID,
+        isForeground: Bool,
+        studyStatus: FriendStudyStatus
+    ) async throws {
         let now = Date()
         try await client
             .from("user_presence")
@@ -372,7 +438,8 @@ final class StudyCloudRepository {
                     userId: userID,
                     isForeground: isForeground,
                     lastSeenAt: now,
-                    updatedAt: now
+                    updatedAt: now,
+                    availabilityStatus: studyStatus
                 ),
                 onConflict: "user_id"
             )
@@ -393,6 +460,14 @@ final class StudyCloudRepository {
         }
     }
 
+    private func fetchTotalStudyTime(for userID: UUID) async throws -> TimeInterval {
+        let seconds: Double = try await client
+            .rpc("friend_total_study_seconds", params: ["p_friend_user_id": userID.uuidString])
+            .execute()
+            .value
+        return seconds
+    }
+
     func fetchMySessions() async throws -> [CloudStudySession] {
         guard let userID = await currentUserID() else { return [] }
         return try await client
@@ -402,6 +477,100 @@ final class StudyCloudRepository {
             .order("started_at", ascending: false)
             .execute()
             .value
+    }
+
+    func fetchVisibleSessions() async throws -> [CloudStudySession] {
+        try await client
+            .from("study_sessions")
+            .select()
+            .order("started_at", ascending: false)
+            .limit(40)
+            .execute()
+            .value
+    }
+
+    func fetchVisibleLikes() async throws -> [CloudSessionLike] {
+        try await client
+            .from("study_session_likes")
+            .select("session_id,user_id")
+            .execute()
+            .value
+    }
+
+    func addLike(sessionID: UUID) async throws {
+        guard let userID = await currentUserID() else { return }
+        try await client
+            .from("study_session_likes")
+            .insert(SessionLikePayload(sessionId: sessionID, userId: userID))
+            .execute()
+    }
+
+    func removeLike(sessionID: UUID) async throws {
+        guard let userID = await currentUserID() else { return }
+        try await client
+            .from("study_session_likes")
+            .delete()
+            .eq("session_id", value: sessionID.uuidString)
+            .eq("user_id", value: userID.uuidString)
+            .execute()
+    }
+
+    func fetchInAppNotifications() async throws -> [CloudInAppNotification] {
+        guard let userID = await currentUserID() else { return [] }
+        return try await client
+            .from("in_app_notifications")
+            .select()
+            .eq("recipient_user_id", value: userID.uuidString)
+            .order("created_at", ascending: false)
+            .limit(50)
+            .execute()
+            .value
+    }
+
+    func recordDailyStreakInAppNotification() async throws {
+        _ = try await client
+            .rpc("record_daily_streak_in_app_notification")
+            .execute()
+    }
+
+    func fetchSubjects() async throws -> [String] {
+        guard let userID = await currentUserID() else { return [] }
+        let subjects: [CloudStudySubject] = try await client
+            .from("study_subjects")
+            .select()
+            .eq("user_id", value: userID.uuidString)
+            .order("created_at", ascending: true)
+            .execute()
+            .value
+        return subjects.map(\.name)
+    }
+
+    func createSubject(_ name: String) async throws {
+        guard let userID = await currentUserID() else { return }
+        try await client
+            .from("study_subjects")
+            .upsert(StudySubjectPayload(userId: userID, name: name), onConflict: "user_id,name")
+            .execute()
+    }
+
+    func deleteSubject(_ name: String) async throws {
+        guard let userID = await currentUserID() else { return }
+        try await client
+            .from("study_subjects")
+            .delete()
+            .eq("user_id", value: userID.uuidString)
+            .eq("name", value: name)
+            .execute()
+    }
+
+    func renameMySessions(from original: String, to updated: String) async throws {
+        guard let userID = await currentUserID() else { return }
+        try await client
+            .from("study_sessions")
+            .update(SubjectRenamePayload(subject: updated))
+            .eq("user_id", value: userID.uuidString)
+            .eq("subject", value: original)
+            .execute()
     }
 
     func fetchStreak() async throws -> CloudStreakState? {
@@ -487,7 +656,8 @@ final class StudyCloudRepository {
         userID: UUID,
         sessionID: UUID
     ) async throws -> String {
-        let path = "\(userID.uuidString)/\(sessionID.uuidString)/timelapse.mov"
+        // Storage RLS compares the first folder with auth.uid(), whose text form is lowercase.
+        let path = "\(userID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())/timelapse.mov"
         _ = try await client.storage
             .from(mediaBucket)
             .upload(
@@ -508,6 +678,30 @@ final class StudyCloudRepository {
             .update(
                 MediaUpdate(
                     videoPath: videoPath,
+                    thumbnailPath: thumbnailPath,
+                    mediaState: .synced
+                )
+            )
+            .eq("id", value: sessionID.uuidString)
+            .execute()
+    }
+
+    func deleteVideoMedia(
+        sessionID: UUID,
+        videoPath: String?,
+        thumbnailPath: String?
+    ) async throws {
+        if let videoPath {
+            _ = try await client.storage
+                .from(mediaBucket)
+                .remove(paths: [videoPath])
+        }
+
+        try await client
+            .from("study_sessions")
+            .update(
+                MediaUpdate(
+                    videoPath: nil,
                     thumbnailPath: thumbnailPath,
                     mediaState: .synced
                 )

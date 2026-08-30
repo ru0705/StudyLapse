@@ -7,7 +7,8 @@ extension ScrollCalendarViewController {
             from: calendar.dateComponents([.year, .month], from: Date())
         )!
 
-        firstMonthDate = calendar.date(byAdding: .month, value: -24, to: baseDate)!
+        let earliestMonth = earliestDate.map { calendar.date(from: calendar.dateComponents([.year, .month], from: $0))! }
+        firstMonthDate = earliestMonth.map { min($0, baseDate) } ?? baseDate
         lastMonthDate = baseDate
 
         months = makeMonths(from: firstMonthDate, to: lastMonthDate, memories: memories)
@@ -45,7 +46,13 @@ extension ScrollCalendarViewController {
         let oldContentHeight = collectionView.contentSize.height
         let oldOffsetY = collectionView.contentOffset.y
 
-        let newFirstMonthDate = calendar.date(byAdding: .month, value: -12, to: firstMonthDate)!
+        let candidateDate = calendar.date(byAdding: .month, value: -12, to: firstMonthDate)!
+        let lowerBound = earliestDate.map { calendar.date(from: calendar.dateComponents([.year, .month], from: $0))! }
+        let newFirstMonthDate = lowerBound.map { max($0, candidateDate) } ?? candidateDate
+        guard newFirstMonthDate < firstMonthDate else {
+            isPrependingMonths = false
+            return
+        }
         let newMonths = makeMonths(
             from: newFirstMonthDate,
             to: calendar.date(byAdding: .month, value: -1, to: firstMonthDate)!,
@@ -116,7 +123,7 @@ extension ScrollCalendarViewController {
             days.append(CalendarDay(
                 date: date,
                 isCurrentMonth: false,
-                memory: findMemory(on: date, from: memories)
+                memories: findMemories(on: date, from: memories)
             ))
         }
 
@@ -126,7 +133,7 @@ extension ScrollCalendarViewController {
             days.append(CalendarDay(
                 date: date,
                 isCurrentMonth: true,
-                memory: findMemory(on: date, from: memories)
+                memories: findMemories(on: date, from: memories)
             ))
         }
 
@@ -137,16 +144,16 @@ extension ScrollCalendarViewController {
             days.append(CalendarDay(
                 date: nextDate,
                 isCurrentMonth: false,
-                memory: findMemory(on: nextDate, from: memories)
+                memories: findMemories(on: nextDate, from: memories)
             ))
         }
 
         return days
     }
 
-    private func findMemory(on date: Date, from memories: [ScrollCalendarMemory]) -> ScrollCalendarMemory? {
+    private func findMemories(on date: Date, from memories: [ScrollCalendarMemory]) -> [ScrollCalendarMemory] {
         memories
             .filter { calendar.isDate($0.date, inSameDayAs: date) }
-            .max { $0.date < $1.date }
+            .sorted { $0.date < $1.date }
     }
 }

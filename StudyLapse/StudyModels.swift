@@ -22,6 +22,7 @@ final class StudySessionRecord {
     var remoteThumbnailPath: String?
     // Optional keeps stores created before cloud sync compatible with lightweight migration.
     var syncStateRawValue: String?
+    var visibilityRawValue: String?
     var lastSyncError: String?
 
     init(
@@ -36,6 +37,7 @@ final class StudySessionRecord {
         remoteVideoPath: String? = nil,
         remoteThumbnailPath: String? = nil,
         syncStateRawValue: String? = "local",
+        visibilityRawValue: String? = "フレンドに公開",
         lastSyncError: String? = nil
     ) {
         self.id = id
@@ -49,6 +51,7 @@ final class StudySessionRecord {
         self.remoteVideoPath = remoteVideoPath
         self.remoteThumbnailPath = remoteThumbnailPath
         self.syncStateRawValue = syncStateRawValue
+        self.visibilityRawValue = visibilityRawValue
         self.lastSyncError = lastSyncError
     }
 }
@@ -62,6 +65,8 @@ final class ActiveStudySessionRecord {
     var modeRawValue: String
     var friendName: String
     var recordingFileName: String?
+    var visibilityRawValue: String?
+    var pausedAt: Date?
 
     init(
         id: UUID,
@@ -70,7 +75,9 @@ final class ActiveStudySessionRecord {
         startedAt: Date,
         modeRawValue: String,
         friendName: String,
-        recordingFileName: String?
+        recordingFileName: String?,
+        visibilityRawValue: String? = "自分のみ",
+        pausedAt: Date? = nil
     ) {
         self.id = id
         self.subject = subject
@@ -79,5 +86,7 @@ final class ActiveStudySessionRecord {
         self.modeRawValue = modeRawValue
         self.friendName = friendName
         self.recordingFileName = recordingFileName
+        self.visibilityRawValue = visibilityRawValue
+        self.pausedAt = pausedAt
     }
 }

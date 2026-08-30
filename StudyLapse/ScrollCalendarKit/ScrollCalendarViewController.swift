@@ -16,6 +16,7 @@ public final class ScrollCalendarViewController: UIViewController {
     }
     var months: [CalendarMonth] = []
     let calendar: Calendar
+    let earliestDate: Date?
     var firstMonthDate: Date = Date()
     var lastMonthDate: Date = Date()
     private var hasScrolledToInitialMonth = false
@@ -43,11 +44,13 @@ public final class ScrollCalendarViewController: UIViewController {
     public init(
         memories: [ScrollCalendarMemory],
         calendar: Calendar = .current,
+        earliestDate: Date? = nil,
         initialMode: ScrollCalendarDisplayMode = .memories,
         videoPlaybackConfiguration: ScrollCalendarVideoPlaybackConfiguration = .init()
     ) {
         self.memories = memories
         self.calendar = calendar
+        self.earliestDate = earliestDate
         self.mode = initialMode
         self.videoPlaybackConfiguration = videoPlaybackConfiguration
         super.init(nibName: nil, bundle: nil)
@@ -163,7 +166,8 @@ public final class ScrollCalendarViewController: UIViewController {
         var configuration = UIButton.Configuration.filled()
         configuration.title = "今日"
         configuration.baseForegroundColor = .white
-        configuration.baseBackgroundColor = .label
+        // `.label` becomes white in Dark Mode, which made the white title invisible.
+        configuration.baseBackgroundColor = .systemGray
         configuration.cornerStyle = .capsule
 
         todayButton.configuration = configuration
@@ -518,6 +522,10 @@ extension ScrollCalendarViewController: UICollectionViewDataSource {
             ) as! CalendarDayCell
 
             cell.configure(day: month.days[indexPath.item], calendar: calendar)
+            let date = month.days[indexPath.item].date
+            cell.onTapDay = { [weak self] in
+                self?.onSelectDate?(date)
+            }
             return cell
         }
     }
@@ -570,9 +578,6 @@ extension ScrollCalendarViewController: UICollectionViewDelegate {
             onSelectMemory?(month.memories[indexPath.item])
         case .calendar:
             let day = month.days[indexPath.item]
-            if let memory = day.memory {
-                onSelectMemory?(memory)
-            }
             onSelectDate?(day.date)
         }
     }

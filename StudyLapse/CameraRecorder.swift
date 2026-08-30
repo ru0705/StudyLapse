@@ -18,6 +18,12 @@ enum StudyMediaLayout {
     static let calendarCellThumbnailAspectRatio: CGFloat = 9.0 / 16.0
 }
 
+private enum StudyVideoStoragePolicy {
+    static let maximumRawDuration: TimeInterval = 60 * 60
+    static let maximumRawFileSize: Int64 = 350 * 1024 * 1024
+    static let maximumExportDimension: CGFloat = 720
+}
+
 enum CameraAccessState: Equatable {
     case idle
     case requesting
@@ -34,6 +40,7 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var latestRecordingURL: URL?
     @Published private(set) var errorMessage: String?
     @Published private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    @Published private(set) var isSwitchingCamera = false
 
     let session = AVCaptureSession()
 
@@ -43,6 +50,9 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
     private var pendingCompletion: ((Result<URL, Error>) -> Void)?
     private var pendingAutoStart = false
     private var currentVideoInput: AVCaptureDeviceInput?
+    private var recordedSegmentURLs: [URL] = []
+    private var pendingCameraPosition: AVCaptureDevice.Position?
+    private var isPausingForBackground = false
 
     func prepare(shouldAutoStartRecording: Bool = false) {
         pendingAutoStart = shouldAutoStartRecording
@@ -110,14 +120,27 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Stops capture when the app leaves the foreground without finalizing the study movie.
+    /// The recorded segment stays in memory and is joined to the next segment after resume.
+    func pauseRecordingForBackground() {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            self.pendingAutoStart = false
+            self.isPausingForBackground = true
+            self.pendingCameraPosition = nil
+
+            guard self.movieOutput.isRecording else {
+                self.stopSessionLocked()
+                return
+            }
+            self.movieOutput.stopRecording()
+        }
+    }
+
     func stopSession() {
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            guard self.session.isRunning else { return }
-            self.session.stopRunning()
-            self.publish { recorder in
-                recorder.isSessionRunning = false
-            }
+            self.stopSessionLocked()
         }
     }
 
@@ -125,10 +148,15 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
-            guard !self.movieOutput.isRecording else {
+            guard !self.isSwitchingCamera else { return }
+
+            if self.movieOutput.isRecording {
                 self.publish { recorder in
-                    recorder.errorMessage = "録画中はカメラを切り替えられません。"
+                    recorder.isSwitchingCamera = true
+                    recorder.errorMessage = nil
                 }
+                self.pendingCameraPosition = self.cameraPosition == .back ? .front : .back
+                self.movieOutput.stopRecording()
                 return
             }
 
@@ -168,7 +196,8 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         guard !isConfigured else { return }
 
         session.beginConfiguration()
-        session.sessionPreset = .high
+        // Keep the temporary source movie bounded before it is converted into a timelapse.
+        session.sessionPreset = .hd1280x720
 
         do {
             let input = try makeVideoInput(for: cameraPosition)
@@ -186,6 +215,11 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
             }
 
             movieOutput.movieFragmentInterval = .invalid
+            movieOutput.maxRecordedDuration = CMTime(
+                seconds: StudyVideoStoragePolicy.maximumRawDuration,
+                preferredTimescale: 600
+            )
+            movieOutput.maxRecordedFileSize = StudyVideoStoragePolicy.maximumRawFileSize
             if let connection = movieOutput.connection(with: .video),
                connection.isVideoRotationAngleSupported(90) {
                 connection.videoRotationAngle = 90
@@ -201,6 +235,10 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
 
     private func switchCameraLocked() throws {
         let nextPosition: AVCaptureDevice.Position = cameraPosition == .back ? .front : .back
+        try switchCameraLocked(to: nextPosition)
+    }
+
+    private func switchCameraLocked(to nextPosition: AVCaptureDevice.Position) throws {
         let newInput = try makeVideoInput(for: nextPosition)
 
         session.beginConfiguration()
@@ -255,9 +293,20 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func stopSessionLocked() {
+        guard session.isRunning else { return }
+        session.stopRunning()
+        publish { recorder in
+            recorder.isSessionRunning = false
+        }
+    }
+
     private func startRecordingLocked() throws {
         guard !movieOutput.isRecording else { return }
 
+        if recordedSegmentURLs.isEmpty {
+            pendingCameraPosition = nil
+        }
         let outputURL = Self.makeRawOutputURL()
         movieOutput.startRecording(to: outputURL, recordingDelegate: self)
 
@@ -268,13 +317,15 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func finalizeRecording(from sourceURL: URL, completion: ((Result<URL, Error>) -> Void)?) {
+    private func finalizeRecording(from sourceURLs: [URL], completion: ((Result<URL, Error>) -> Void)?) {
         Task { [weak self] in
             guard let self else { return }
 
             do {
-                let exportURL = try await Self.exportTimelapse(from: sourceURL)
-                try? FileManager.default.removeItem(at: sourceURL)
+                // A single composition track keeps every segment in chronological order.
+                // This is more reliable than per-camera transforms on physical devices.
+                let exportURL = try await Self.exportSimpleTimelapse(from: sourceURLs)
+                sourceURLs.forEach { try? FileManager.default.removeItem(at: $0) }
 
                 self.publish { recorder in
                     recorder.isRecording = false
@@ -283,11 +334,10 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
                     completion?(.success(exportURL))
                 }
             } catch {
-                // Keep a playable fallback when timelapse composition fails on-device.
-                let fallbackURL = Self.makeFinalOutputURL()
+                // Retry with per-segment transforms for devices that reject a plain composition.
                 do {
-                    try? FileManager.default.removeItem(at: fallbackURL)
-                    try FileManager.default.moveItem(at: sourceURL, to: fallbackURL)
+                    let fallbackURL = try await Self.exportTimelapse(from: sourceURLs)
+                    sourceURLs.forEach { try? FileManager.default.removeItem(at: $0) }
 
                     self.publish { recorder in
                         recorder.isRecording = false
@@ -306,48 +356,82 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private static func exportTimelapse(from sourceURL: URL) async throws -> URL {
-        let asset = AVURLAsset(url: sourceURL)
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        guard let videoTrack = videoTracks.first else {
-            throw CameraRecorderError.videoTrackUnavailable
-        }
+    private static func exportTimelapse(from sourceURLs: [URL]) async throws -> URL {
+        guard let firstURL = sourceURLs.first else { throw CameraRecorderError.videoTrackUnavailable }
+        let firstAsset = AVURLAsset(url: firstURL)
+        let firstTracks = try await firstAsset.loadTracks(withMediaType: .video)
+        guard let firstTrack = firstTracks.first else { throw CameraRecorderError.videoTrackUnavailable }
 
-        let sourceDuration = try await asset.load(.duration)
-        let preferredTransform = try await videoTrack.load(.preferredTransform)
-        let naturalSize = try await videoTrack.load(.naturalSize)
+        let preferredTransform = try await firstTrack.load(.preferredTransform)
+        let naturalSize = try await firstTrack.load(.naturalSize)
         let composition = AVMutableComposition()
-        guard let compositionTrack = composition.addMutableTrack(
-            withMediaType: .video,
-            preferredTrackID: kCMPersistentTrackID_Invalid
-        ) else {
-            throw CameraRecorderError.cannotCreateComposition
+        let renderSize = renderSize(
+            for: CGRect(origin: .zero, size: naturalSize).applying(preferredTransform).standardized.size,
+            aspectRatio: StudyMediaLayout.videoAspectRatio
+        )
+        var segments: [(track: AVMutableCompositionTrack, sourceTrack: AVAssetTrack, start: CMTime, duration: CMTime)] = []
+        var insertionTime = CMTime.zero
+        for sourceURL in sourceURLs {
+            let asset = AVURLAsset(url: sourceURL)
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            guard let track = tracks.first else { continue }
+            let duration = try await asset.load(.duration)
+            guard let compositionTrack = composition.addMutableTrack(
+                withMediaType: .video,
+                preferredTrackID: kCMPersistentTrackID_Invalid
+            ) else {
+                throw CameraRecorderError.cannotCreateComposition
+            }
+            try compositionTrack.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration),
+                of: track,
+                at: insertionTime
+            )
+            segments.append((compositionTrack, track, insertionTime, duration))
+            insertionTime = insertionTime + duration
         }
 
-        try compositionTrack.insertTimeRange(
-            CMTimeRange(start: .zero, duration: sourceDuration),
-            of: videoTrack,
-            at: .zero
-        )
+        guard !segments.isEmpty else { throw CameraRecorderError.videoTrackUnavailable }
 
-        let sourceSeconds = max(CMTimeGetSeconds(sourceDuration), 1)
+        let sourceSeconds = max(CMTimeGetSeconds(insertionTime), 1)
         let targetSeconds = min(max(sourceSeconds / 30.0, 4.0), 12.0)
         let scaledDuration = CMTime(seconds: targetSeconds, preferredTimescale: 600)
-        compositionTrack.scaleTimeRange(
-            CMTimeRange(start: .zero, duration: sourceDuration),
+        composition.scaleTimeRange(
+            CMTimeRange(start: .zero, duration: insertionTime),
             toDuration: scaledDuration
         )
 
-        let videoComposition = makeVideoComposition(
-            naturalSize: naturalSize,
-            preferredTransform: preferredTransform,
-            duration: scaledDuration
-        )
+        let scale = targetSeconds / sourceSeconds
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.renderSize = renderSize
+        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+        var instructions: [AVMutableVideoCompositionInstruction] = []
+        for segment in segments {
+            let sourceTransform = try await segment.sourceTrack.load(.preferredTransform)
+            let sourceSize = try await segment.sourceTrack.load(.naturalSize)
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(
+                start: CMTime(seconds: CMTimeGetSeconds(segment.start) * scale, preferredTimescale: 600),
+                duration: CMTime(seconds: CMTimeGetSeconds(segment.duration) * scale, preferredTimescale: 600)
+            )
+            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: segment.track)
+            layerInstruction.setTransform(
+                aspectFillTransform(
+                    naturalSize: sourceSize,
+                    preferredTransform: sourceTransform,
+                    renderSize: renderSize
+                ),
+                at: instruction.timeRange.start
+            )
+            instruction.layerInstructions = [layerInstruction]
+            instructions.append(instruction)
+        }
+        videoComposition.instructions = instructions
 
         let exportURL = makeFinalOutputURL()
         try? FileManager.default.removeItem(at: exportURL)
 
-        guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+        guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetMediumQuality) else {
             throw CameraRecorderError.cannotCreateExportSession
         }
 
@@ -357,48 +441,88 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         return exportURL
     }
 
-    private static func makeVideoComposition(
+    private static func exportSimpleTimelapse(from sourceURLs: [URL]) async throws -> URL {
+        let composition = AVMutableComposition()
+        guard let compositionTrack = composition.addMutableTrack(
+            withMediaType: .video,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw CameraRecorderError.cannotCreateComposition
+        }
+
+        var insertionTime = CMTime.zero
+        for sourceURL in sourceURLs {
+            let asset = AVURLAsset(url: sourceURL)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { continue }
+            let duration = try await asset.load(.duration)
+            try compositionTrack.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration),
+                of: track,
+                at: insertionTime
+            )
+            insertionTime = insertionTime + duration
+        }
+
+        guard insertionTime > .zero else { throw CameraRecorderError.videoTrackUnavailable }
+        let sourceSeconds = max(CMTimeGetSeconds(insertionTime), 1)
+        let targetSeconds = min(max(sourceSeconds / 30.0, 4.0), 12.0)
+        compositionTrack.scaleTimeRange(
+            CMTimeRange(start: .zero, duration: insertionTime),
+            toDuration: CMTime(seconds: targetSeconds, preferredTimescale: 600)
+        )
+
+        let exportURL = makeFinalOutputURL()
+        try? FileManager.default.removeItem(at: exportURL)
+        guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetMediumQuality) else {
+            throw CameraRecorderError.cannotCreateExportSession
+        }
+        exportSession.shouldOptimizeForNetworkUse = true
+        try await exportSession.export(to: exportURL, as: .mov)
+        return exportURL
+    }
+
+    private static func aspectFillTransform(
         naturalSize: CGSize,
         preferredTransform: CGAffineTransform,
-        duration: CMTime
-    ) -> AVMutableVideoComposition {
+        renderSize: CGSize
+    ) -> CGAffineTransform {
         let transformedBounds = CGRect(origin: .zero, size: naturalSize)
             .applying(preferredTransform)
             .standardized
         let orientedSize = transformedBounds.size
-        let renderSize = renderSize(for: orientedSize, aspectRatio: StudyMediaLayout.videoAspectRatio)
-
-        let cropOffsetX = max((orientedSize.width - renderSize.width) / 2, 0)
-        let cropOffsetY = max((orientedSize.height - renderSize.height) / 2, 0)
-        let normalizedTransform = preferredTransform.translatedBy(
+        let scale = max(renderSize.width / max(orientedSize.width, 1), renderSize.height / max(orientedSize.height, 1))
+        let scaledSize = CGSize(width: orientedSize.width * scale, height: orientedSize.height * scale)
+        let normalizedTransform = preferredTransform
+            .translatedBy(
             x: -transformedBounds.origin.x,
             y: -transformedBounds.origin.y
         )
-        let croppedTransform = normalizedTransform.translatedBy(x: -cropOffsetX, y: -cropOffsetY)
-
-        let instruction = AVMutableVideoCompositionInstruction()
-        instruction.timeRange = CMTimeRange(start: .zero, duration: duration)
-
-        let layerInstruction = AVMutableVideoCompositionLayerInstruction()
-        layerInstruction.setTransform(croppedTransform, at: .zero)
-        instruction.layerInstructions = [layerInstruction]
-
-        let videoComposition = AVMutableVideoComposition()
-        videoComposition.instructions = [instruction]
-        videoComposition.renderSize = renderSize
-        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
-        return videoComposition
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+        return normalizedTransform.concatenating(
+            CGAffineTransform(
+                translationX: (renderSize.width - scaledSize.width) / 2,
+                y: (renderSize.height - scaledSize.height) / 2
+            )
+        )
     }
 
     private static func renderSize(for sourceSize: CGSize, aspectRatio: CGFloat) -> CGSize {
         guard sourceSize.width > 0, sourceSize.height > 0 else { return sourceSize }
 
         let sourceAspectRatio = sourceSize.width / sourceSize.height
+        let uncappedSize: CGSize
         if sourceAspectRatio > aspectRatio {
-            return CGSize(width: floor(sourceSize.height * aspectRatio), height: floor(sourceSize.height))
+            uncappedSize = CGSize(width: floor(sourceSize.height * aspectRatio), height: floor(sourceSize.height))
         } else {
-            return CGSize(width: floor(sourceSize.width), height: floor(sourceSize.width / aspectRatio))
+            uncappedSize = CGSize(width: floor(sourceSize.width), height: floor(sourceSize.width / aspectRatio))
         }
+        let maximumDimension = max(uncappedSize.width, uncappedSize.height)
+        guard maximumDimension > StudyVideoStoragePolicy.maximumExportDimension else { return uncappedSize }
+        let scale = StudyVideoStoragePolicy.maximumExportDimension / maximumDimension
+        return CGSize(
+            width: floor(uncappedSize.width * scale / 2) * 2,
+            height: floor(uncappedSize.height * scale / 2) * 2
+        )
     }
 
     private static func makeRawOutputURL() -> URL {
@@ -444,6 +568,49 @@ extension CameraRecorder: AVCaptureFileOutputRecordingDelegate {
         sessionQueue.async { [weak self] in
             guard let self else { return }
 
+            if self.isPausingForBackground {
+                self.isPausingForBackground = false
+                self.pendingCameraPosition = nil
+                if error == nil {
+                    self.recordedSegmentURLs.append(outputFileURL)
+                }
+                self.stopSessionLocked()
+                self.publish { recorder in
+                    recorder.isRecording = false
+                    recorder.isSwitchingCamera = false
+                    recorder.errorMessage = error?.localizedDescription
+                }
+                return
+            }
+
+            if let nextPosition = self.pendingCameraPosition {
+                self.pendingCameraPosition = nil
+                if let error {
+                    self.publish { recorder in
+                        recorder.isRecording = false
+                        recorder.isSwitchingCamera = false
+                        recorder.errorMessage = error.localizedDescription
+                    }
+                    return
+                }
+
+                self.recordedSegmentURLs.append(outputFileURL)
+                do {
+                    try self.switchCameraLocked(to: nextPosition)
+                    try self.startRecordingLocked()
+                    self.publish { recorder in
+                        recorder.isSwitchingCamera = false
+                    }
+                } catch {
+                    self.publish { recorder in
+                        recorder.isRecording = false
+                        recorder.isSwitchingCamera = false
+                        recorder.errorMessage = error.localizedDescription
+                    }
+                }
+                return
+            }
+
             let completion = self.pendingCompletion
             self.pendingCompletion = nil
 
@@ -456,7 +623,9 @@ extension CameraRecorder: AVCaptureFileOutputRecordingDelegate {
                 return
             }
 
-            self.finalizeRecording(from: outputFileURL, completion: completion)
+            let sourceURLs = self.recordedSegmentURLs + [outputFileURL]
+            self.recordedSegmentURLs.removeAll(keepingCapacity: false)
+            self.finalizeRecording(from: sourceURLs, completion: completion)
         }
     }
 }

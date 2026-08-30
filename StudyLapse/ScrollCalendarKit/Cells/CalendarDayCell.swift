@@ -1,18 +1,15 @@
 import UIKit
 
-final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell {
+final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell, UIScrollViewDelegate {
     static let reuseIdentifier = "CalendarDayCell"
 
-    private let videoView = LoopingVideoView()
-    private let imageView = UIImageView()
+    private let thumbnailScrollView = UIScrollView()
+    private let pageControl = UIPageControl()
     private let dayLabel = UILabel()
     private let rightBorderView = UIView()
     private let bottomBorderView = UIView()
-    private var videoURL: URL?
-
-    var hasVideo: Bool {
-        videoURL != nil
-    }
+    var onTapDay: (() -> Void)?
+    var hasVideo: Bool { false }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -25,53 +22,47 @@ final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell {
 
     override func prepareForReuse() {
         super.prepareForReuse()
-        videoURL = nil
-        videoView.stop()
-        imageView.image = nil
-        imageView.isHidden = true
+        thumbnailScrollView.subviews.forEach { $0.removeFromSuperview() }
+        pageControl.numberOfPages = 0
+        pageControl.isHidden = true
         dayLabel.text = nil
         contentView.backgroundColor = .systemBackground
         dayLabel.textColor = .label
+        onTapDay = nil
     }
 
     func configure(day: CalendarDay, calendar: Calendar) {
         let dayNumber = calendar.component(.day, from: day.date)
         dayLabel.text = "\(dayNumber)"
-        videoURL = nil
+        let memories = day.memories
+        configureThumbnails(memories)
 
-        if let memory = day.memory, memory.videoURL != nil {
-            videoURL = memory.videoURL
-            imageView.image = memory.image
-            imageView.isHidden = memory.image == nil
-            videoView.configure(url: nil)
-            dayLabel.textColor = .white
-        } else if let image = day.memory?.image {
-            videoView.stop()
-            imageView.image = image
-            imageView.isHidden = false
+        if !memories.isEmpty {
             dayLabel.textColor = .white
         } else {
-            videoView.stop()
-            imageView.image = nil
-            imageView.isHidden = true
             dayLabel.textColor = day.isCurrentMonth ? .label : .tertiaryLabel
         }
     }
 
     func startVideoPlayback() {
-        videoView.configure(url: videoURL)
+        // Calendar cells use still thumbnails, allowing horizontal paging through every log.
     }
 
     func stopVideoPlayback() {
-        videoView.stop()
+        // Nothing to stop for still thumbnails.
     }
 
     private func setup() {
         contentView.backgroundColor = .systemBackground
         contentView.clipsToBounds = true
 
-        imageView.contentMode = .scaleAspectFill
-        imageView.clipsToBounds = true
+        thumbnailScrollView.isPagingEnabled = true
+        thumbnailScrollView.showsHorizontalScrollIndicator = false
+        thumbnailScrollView.clipsToBounds = true
+        thumbnailScrollView.isDirectionalLockEnabled = true
+        thumbnailScrollView.delegate = self
+        pageControl.currentPageIndicatorTintColor = .white
+        pageControl.pageIndicatorTintColor = .white.withAlphaComponent(0.45)
 
         dayLabel.font = .preferredFont(forTextStyle: .subheadline)
         dayLabel.adjustsFontForContentSizeCategory = true
@@ -80,28 +71,23 @@ final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell {
         rightBorderView.backgroundColor = .separator
         bottomBorderView.backgroundColor = .separator
 
-        contentView.addSubview(imageView)
-        contentView.addSubview(videoView)
+        contentView.addSubview(thumbnailScrollView)
+        contentView.addSubview(pageControl)
         contentView.addSubview(rightBorderView)
         contentView.addSubview(bottomBorderView)
         contentView.addSubview(dayLabel)
 
-        videoView.translatesAutoresizingMaskIntoConstraints = false
-        imageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailScrollView.translatesAutoresizingMaskIntoConstraints = false
+        pageControl.translatesAutoresizingMaskIntoConstraints = false
         rightBorderView.translatesAutoresizingMaskIntoConstraints = false
         bottomBorderView.translatesAutoresizingMaskIntoConstraints = false
         dayLabel.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
-            videoView.topAnchor.constraint(equalTo: contentView.topAnchor),
-            videoView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            videoView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            videoView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-
-            imageView.topAnchor.constraint(equalTo: contentView.topAnchor),
-            imageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            thumbnailScrollView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            thumbnailScrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            thumbnailScrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            thumbnailScrollView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
 
             rightBorderView.topAnchor.constraint(equalTo: contentView.topAnchor),
             rightBorderView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
@@ -114,7 +100,53 @@ final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell {
             bottomBorderView.heightAnchor.constraint(equalToConstant: 0.5),
 
             dayLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -8),
-            dayLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8)
+            dayLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 8),
+            pageControl.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            pageControl.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -3)
         ])
+
+        let tapGesture = UITapGestureRecognizer(target: self, action: #selector(dayTapped))
+        tapGesture.delegate = self
+        tapGesture.cancelsTouchesInView = false
+        contentView.addGestureRecognizer(tapGesture)
+    }
+
+    @objc private func dayTapped() {
+        onTapDay?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = thumbnailScrollView.bounds.width
+        let height = thumbnailScrollView.bounds.height
+        for (index, view) in thumbnailScrollView.subviews.enumerated() {
+            view.frame = CGRect(x: CGFloat(index) * width, y: 0, width: width, height: height)
+        }
+        thumbnailScrollView.contentSize = CGSize(width: width * CGFloat(thumbnailScrollView.subviews.count), height: height)
+    }
+
+    private func configureThumbnails(_ memories: [ScrollCalendarMemory]) {
+        thumbnailScrollView.subviews.forEach { $0.removeFromSuperview() }
+        for memory in memories {
+            let imageView = UIImageView(image: memory.image)
+            imageView.contentMode = .scaleAspectFill
+            imageView.clipsToBounds = true
+            thumbnailScrollView.addSubview(imageView)
+        }
+        pageControl.numberOfPages = memories.count
+        pageControl.currentPage = max(memories.count - 1, 0)
+        pageControl.isHidden = memories.count < 2
+        setNeedsLayout()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === thumbnailScrollView, scrollView.bounds.width > 0 else { return }
+        pageControl.currentPage = Int((scrollView.contentOffset.x / scrollView.bounds.width).rounded())
+    }
+}
+
+extension CalendarDayCell: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        true
     }
 }
