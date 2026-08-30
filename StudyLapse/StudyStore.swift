@@ -1887,7 +1887,7 @@ final class StudyStore {
 }
 
 private enum DemoDataSeeder {
-    private static let seedVersion = 2
+    private static let seedVersion = 3
     private static let seedMarkerKey = "StudyLapseDemo.seedVersion"
 
     struct PresentationData {
@@ -1915,13 +1915,11 @@ private enum DemoDataSeeder {
         let subjectData = [
             ("英語", "長文問題を解いた", 80),
             ("数学", "数列を復習", 65),
-            ("国語", "古文単語を確認", 45),
-            ("理科", "化学の演習", 70),
-            ("情報", "アルゴリズム", 50)
+            ("国語", "古文単語を確認", 45)
         ]
         let offsets = Array(0..<30)
 
-        return offsets.enumerated().compactMap { index, offset in
+        var seededSessions: [StudySession] = offsets.enumerated().compactMap { index, offset in
             guard let day = calendar.date(byAdding: .day, value: -offset, to: now),
                   let start = calendar.date(bySettingHour: 18 + (index % 2), minute: 10, second: 0, of: day) else {
                 return nil
@@ -1940,7 +1938,43 @@ private enum DemoDataSeeder {
                 visibility: .friends
             )
         }
-        .sorted { $0.startedAt > $1.startedAt }
+
+        // One day is intentionally packed with three subjects so the calendar's day detail
+        // demonstrates multiple logs, subject summaries, and multiple playable videos.
+        if let today = calendar.date(bySettingHour: 14, minute: 0, second: 0, of: now) {
+            seededSessions.append(
+                StudySession(
+                    id: uuid("D1000000-0000-4000-8000-000000000031"),
+                    subject: "数学",
+                    memo: "図形と方程式を復習",
+                    startedAt: today,
+                    endedAt: today.addingTimeInterval(55 * 60),
+                    mode: .solo,
+                    friendName: "",
+                    recordingFileName: recordingFileName(for: 30),
+                    syncState: .local,
+                    visibility: .friends
+                )
+            )
+        }
+        if let today = calendar.date(bySettingHour: 20, minute: 15, second: 0, of: now) {
+            seededSessions.append(
+                StudySession(
+                    id: uuid("D1000000-0000-4000-8000-000000000032"),
+                    subject: "国語",
+                    memo: "現代文を演習",
+                    startedAt: today,
+                    endedAt: today.addingTimeInterval(50 * 60),
+                    mode: .withFriends,
+                    friendName: "あおい",
+                    recordingFileName: recordingFileName(for: 31),
+                    syncState: .local,
+                    visibility: .friends
+                )
+            )
+        }
+
+        return seededSessions.sorted { $0.startedAt > $1.startedAt }
     }
 
     static func isSeedSessionID(_ id: UUID) -> Bool {
@@ -1948,7 +1982,7 @@ private enum DemoDataSeeder {
     }
 
     static func installBundledMedia(in destinationDirectory: URL) {
-        for index in 0..<30 {
+        for index in 0..<32 {
             let resourceName = mediaResourceName(for: index)
             let destinationURL = destinationDirectory.appendingPathComponent(recordingFileName(for: index))
             guard !FileManager.default.fileExists(atPath: destinationURL.path),
