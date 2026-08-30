@@ -1091,6 +1091,11 @@ final class StudyStore {
         activeSession != nil
     }
 
+    var demoVideoCount: Int {
+        guard environment.isDemo else { return 0 }
+        return sessions.filter { recordingURL(for: $0) != nil }.count
+    }
+
     func sessions(on date: Date) -> [StudySession] {
         let calendar = Calendar.current
         return sessions
@@ -1115,6 +1120,72 @@ final class StudyStore {
 
     func recordingURL(forFileName fileName: String) -> URL {
         recordingDirectory().appendingPathComponent(fileName)
+    }
+
+    @discardableResult
+    func importDemoVideos(from urls: [URL]) -> String {
+        guard environment.isDemo else { return "動画の読み込みはデモ版でのみ利用できます。" }
+
+        let targets = sessions.sorted { $0.startedAt > $1.startedAt }.prefix(6)
+        guard !targets.isEmpty else { return "動画を割り当てるデモログがありません。" }
+
+        var importedCount = 0
+        var failedCount = 0
+        for (sourceURL, session) in zip(urls.prefix(targets.count), targets) {
+            let didAccess = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess { sourceURL.stopAccessingSecurityScopedResource() }
+            }
+
+            let fileExtension = sourceURL.pathExtension.isEmpty ? "mp4" : sourceURL.pathExtension.lowercased()
+            let fileName = "demo-\(session.id.uuidString.lowercased()).\(fileExtension)"
+            let destinationURL = recordingURL(forFileName: fileName)
+
+            do {
+                if FileManager.default.fileExists(atPath: destinationURL.path) {
+                    try FileManager.default.removeItem(at: destinationURL)
+                }
+                try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
+
+                guard let sessionIndex = sessions.firstIndex(where: { $0.id == session.id }) else { continue }
+                if let previousFileName = sessions[sessionIndex].recordingFileName,
+                   previousFileName != fileName {
+                    try? FileManager.default.removeItem(at: recordingURL(forFileName: previousFileName))
+                }
+                sessions[sessionIndex].recordingFileName = fileName
+                sessions[sessionIndex].remoteVideoPath = nil
+                remoteMediaURLs[session.id] = nil
+
+                if let feedIndex = feedSessions.firstIndex(where: { $0.id == session.id }) {
+                    let feedItem = feedSessions[feedIndex]
+                    var feedSession = feedItem.session
+                    feedSession.recordingFileName = fileName
+                    feedSession.remoteVideoPath = nil
+                    feedSessions[feedIndex] = FeedStudySession(
+                        session: feedSession,
+                        authorID: feedItem.authorID,
+                        authorName: feedItem.authorName,
+                        authorEmoji: feedItem.authorEmoji,
+                        likeCount: feedItem.likeCount,
+                        isLikedByCurrentUser: feedItem.isLikedByCurrentUser
+                    )
+                }
+
+                if let record = fetchSessionRecords().first(where: { $0.id == session.id }) {
+                    record.recordingFileName = fileName
+                    record.remoteVideoPath = nil
+                    record.remoteThumbnailPath = nil
+                }
+                importedCount += 1
+            } catch {
+                failedCount += 1
+            }
+        }
+
+        saveContext()
+        if importedCount == 0 { return "動画を読み込めませんでした。MP4またはMOVを選択してください。" }
+        if failedCount > 0 { return "\(importedCount)本を追加しました。一部の動画は読み込めませんでした。" }
+        return "\(importedCount)本のデモ動画を追加しました。カレンダーとLogから再生できます。"
     }
 
     func deleteSession(_ session: StudySession) async -> Bool {
