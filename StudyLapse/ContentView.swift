@@ -2664,12 +2664,32 @@ private struct AccountDeletionScreen: View {
     @Environment(StudyStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var isConfirmingDeletion = false
+    @State private var isConfirmingDemoReset = false
     @State private var isDeleting = false
     @State private var isSigningOut = false
 
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 24) {
+                if store.isDemoMode {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("デモデータをリセット", systemImage: "arrow.counterclockwise")
+                            .font(.title3.weight(.bold))
+                        Text("画面録画用のプロフィール、勉強ログ、フレンド、通知を初期状態に戻します。通常版のデータには影響しません。")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(18)
+                    .cardStyle()
+
+                    Button("デモデータをリセット", role: .destructive) {
+                        isConfirmingDemoReset = true
+                    }
+                    .buttonStyle(.bordered)
+                }
+
                 VStack(alignment: .leading, spacing: 12) {
                     Label("ログアウト", systemImage: "rectangle.portrait.and.arrow.right")
                         .font(.title3.weight(.bold))
@@ -2739,6 +2759,13 @@ private struct AccountDeletionScreen: View {
             }
         } message: {
             Text("この操作は取り消せません。削除後はログインやフレンド機能を利用できなくなります。")
+        }
+        .confirmationDialog("デモデータをリセットしますか？", isPresented: $isConfirmingDemoReset, titleVisibility: .visible) {
+            Button("リセット", role: .destructive) {
+                store.resetDemoData()
+            }
+        } message: {
+            Text("デモ版の勉強ログと動画だけを初期状態に戻します。通常版のデータには影響しません。")
         }
     }
 }
@@ -4983,7 +5010,7 @@ struct ContentView_Previews: PreviewProvider {
             ActiveStudySessionRecord.self,
             configurations: configuration
         )
-        return StudyStore(modelContext: container.mainContext)
+        return StudyStore(modelContext: container.mainContext, environment: .current)
     }()
 
     static var previews: some View {

@@ -8,6 +8,20 @@
 import SwiftUI
 import SwiftData
 
+struct AppEnvironment {
+    let isDemo: Bool
+
+    static let current = AppEnvironment(
+        isDemo: {
+            #if DEMO
+            true
+            #else
+            false
+            #endif
+        }()
+    )
+}
+
 @main
 struct StudyLapseApp: App {
     private let modelContainer: ModelContainer
@@ -15,15 +29,20 @@ struct StudyLapseApp: App {
     @State private var store: StudyStore
 
     init() {
+        let environment = AppEnvironment.current
         do {
+            let configuration = environment.isDemo
+                ? ModelConfiguration("StudyLapseDemo")
+                : ModelConfiguration()
             let container = try ModelContainer(
                 for: StudySessionRecord.self,
-                ActiveStudySessionRecord.self
+                ActiveStudySessionRecord.self,
+                configurations: configuration
             )
             modelContainer = container
             persistenceRecoveryMessage = nil
             UserDefaults.standard.removeObject(forKey: "StudyLapse.persistenceRecoveryMessage")
-            _store = State(initialValue: StudyStore(modelContext: container.mainContext))
+            _store = State(initialValue: StudyStore(modelContext: container.mainContext, environment: environment))
         } catch {
             let message = "端末内の記録を保護するため、データベースを開けませんでした。アプリを終了して再度開いてください。解決しない場合は、記録を削除する前にサポートへ連絡してください。"
             UserDefaults.standard.set(error.localizedDescription, forKey: "StudyLapse.persistenceRecoveryMessage")
@@ -37,7 +56,7 @@ struct StudyLapseApp: App {
             )
             modelContainer = fallbackContainer
             persistenceRecoveryMessage = message
-            _store = State(initialValue: StudyStore(modelContext: fallbackContainer.mainContext))
+            _store = State(initialValue: StudyStore(modelContext: fallbackContainer.mainContext, environment: environment))
         }
     }
 

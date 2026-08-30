@@ -357,8 +357,10 @@ final class StudyStore {
     private(set) var isRestoringCloudSession = true
     private(set) var isLoadingSharedData = false
     private(set) var hasAuthenticatedCloudSession = false
+    let isDemoMode: Bool
 
     private let modelContext: ModelContext
+    private let environment: AppEnvironment
     private let cloudRepository = StudyCloudRepository()
     private var remoteMediaURLs: [UUID: URL] = [:]
     private var callRefreshTask: Task<Void, Never>?
@@ -366,8 +368,10 @@ final class StudyStore {
     private var presenceHeartbeatTask: Task<Void, Never>?
     private static let statusBeforeCallKey = "friendStudyStatusBeforeCall"
 
-    init(modelContext: ModelContext) {
+    init(modelContext: ModelContext, environment: AppEnvironment) {
         self.modelContext = modelContext
+        self.environment = environment
+        isDemoMode = environment.isDemo
         if UserDefaults.standard.object(forKey: Self.calendarStartDateKey) == nil {
             UserDefaults.standard.set(Date(), forKey: Self.calendarStartDateKey)
         }
@@ -377,13 +381,20 @@ final class StudyStore {
         loadCustomSubjects()
         loadSubjectColors()
         refreshFriendStates()
+        if environment.isDemo {
+            seedDemoDataIfNeeded()
+        }
     }
 
     var isCloudSyncEnabled: Bool {
-        cloudProfile != nil
+        !environment.isDemo && cloudProfile != nil
     }
 
     func restoreCloudSession() async {
+        if environment.isDemo {
+            isRestoringCloudSession = false
+            return
+        }
         guard let userID = await cloudRepository.currentUserID() else {
             isRestoringCloudSession = false
             return
@@ -461,6 +472,10 @@ final class StudyStore {
 
     @discardableResult
     func signOutCloudAccount() async -> Bool {
+        guard !environment.isDemo else {
+            cloudErrorMessage = "デモ版ではログアウトできません。"
+            return false
+        }
         isRestoringCloudSession = true
         defer { isRestoringCloudSession = false }
         do {
@@ -538,6 +553,20 @@ final class StudyStore {
         avatarColor: String = ProfileAvatarColor.rose.rawValue,
         themeColor _: String = ProfileThemeColor.rose.rawValue
     ) async {
+        if environment.isDemo, let profile = cloudProfile {
+            let name = String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
+            let level = String(grade.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+            guard !name.isEmpty else { return }
+            cloudProfile = CloudProfile(
+                id: profile.id,
+                displayName: name,
+                grade: level,
+                friendCode: profile.friendCode,
+                avatarEmoji: ProfileAvatarEmoji.normalized(avatarEmoji),
+                avatarColor: ProfileAvatarColor.normalized(avatarColor)
+            )
+            return
+        }
         guard let userID = await cloudRepository.currentUserID(),
               cloudProfile != nil else { return }
         let name = String(displayName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
@@ -567,6 +596,7 @@ final class StudyStore {
     }
 
     func refreshFriendData() async {
+        if environment.isDemo { return }
         guard isCloudSyncEnabled else {
             friendRequests = []
             refreshFriendStates()
@@ -620,6 +650,7 @@ final class StudyStore {
     }
 
     func refreshFeed() async {
+        if environment.isDemo { return }
         guard isCloudSyncEnabled, let currentUserID = await cloudRepository.currentUserID() else {
             feedSessions = []
             return
@@ -694,6 +725,7 @@ final class StudyStore {
     }
 
     func refreshInAppNotifications() async {
+        if environment.isDemo { return }
         guard isCloudSyncEnabled else {
             inAppNotifications = []
             return
@@ -709,6 +741,10 @@ final class StudyStore {
     }
 
     func sendFriendRequest(friendCode: String) async -> CloudProfile? {
+        guard !environment.isDemo else {
+            friendOperationMessage = "デモ版ではフレンド申請を送れません。"
+            return nil
+        }
         let code = friendCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return nil }
         do {
@@ -727,6 +763,10 @@ final class StudyStore {
     }
 
     func respondToFriendRequest(_ request: CloudFriendRequest, accept: Bool) async {
+        guard !environment.isDemo else {
+            friendOperationMessage = "デモ版ではフレンド申請を操作できません。"
+            return
+        }
         do {
             try await cloudRepository.respondToFriendRequest(id: request.id, accept: accept)
             friendOperationMessage = accept ? "フレンドになりました。" : "申請を拒否しました。"
@@ -756,6 +796,10 @@ final class StudyStore {
     }
 
     func deleteCloudAccount() async -> Bool {
+        guard !environment.isDemo else {
+            cloudErrorMessage = "デモ版ではアカウントを削除できません。"
+            return false
+        }
         guard hasAuthenticatedCloudSession else { return false }
         do {
             try await cloudRepository.deleteMyAccount()
@@ -1410,6 +1454,46 @@ final class StudyStore {
         activeSession = fetchActiveRecord()?.activeStudySession
     }
 
+    func resetDemoData() {
+        guard environment.isDemo else { return }
+
+        for record in fetchSessionRecords() {
+            modelContext.delete(record)
+        }
+        deleteExistingActiveRecords()
+        saveContext()
+        try? FileManager.default.removeItem(at: recordingDirectory())
+        DemoDataSeeder.clearSeedMarker()
+        sessions = []
+        activeSession = nil
+        seedDemoDataIfNeeded()
+    }
+
+    private func seedDemoDataIfNeeded() {
+        guard environment.isDemo else { return }
+
+        if DemoDataSeeder.needsSeed(existingSessionCount: sessions.count) {
+            for session in DemoDataSeeder.sessions() {
+                modelContext.insert(StudySessionRecord(session: session))
+            }
+            saveContext()
+            DemoDataSeeder.markSeeded()
+            load()
+        }
+
+        let demo = DemoDataSeeder.makePresentationData(from: sessions)
+        cloudProfile = demo.profile
+        cloudStreak = demo.streak
+        friends = demo.friends
+        feedSessions = demo.feed
+        inAppNotifications = demo.notifications
+        hasAuthenticatedCloudSession = true
+        requiresCloudProfileSetup = false
+        studyStatus = .studying
+        profileThemeColor = ProfileThemeColor.rose.rawValue
+        StudyTheme.activeThemeColor = profileThemeColor
+    }
+
     private static let customSubjectsKey = "studyCustomSubjects"
     private static let calendarStartDateKey = "studyLapseCalendarStartDate"
     private static let starterSubjects = ["国語", "数学", "英語"]
@@ -1503,7 +1587,7 @@ final class StudyStore {
     }
 
     private func refreshFriendStates() {
-        guard !isCloudSyncEnabled else { return }
+        guard !isCloudSyncEnabled, !environment.isDemo else { return }
         // Friends only exist after they are retrieved from the signed-in account.
         friends = []
     }
@@ -1794,6 +1878,102 @@ final class StudyStore {
         }
 
         return (streak, usedTickets)
+    }
+}
+
+private enum DemoDataSeeder {
+    private static let seedVersion = 1
+    private static let seedMarkerKey = "StudyLapseDemo.seedVersion"
+
+    struct PresentationData {
+        let profile: CloudProfile
+        let streak: CloudStreakState
+        let friends: [FriendProfile]
+        let feed: [FeedStudySession]
+        let notifications: [CloudInAppNotification]
+    }
+
+    static func needsSeed(existingSessionCount: Int) -> Bool {
+        UserDefaults.standard.integer(forKey: seedMarkerKey) != seedVersion || existingSessionCount == 0
+    }
+
+    static func markSeeded() {
+        UserDefaults.standard.set(seedVersion, forKey: seedMarkerKey)
+    }
+
+    static func clearSeedMarker() {
+        UserDefaults.standard.removeObject(forKey: seedMarkerKey)
+    }
+
+    static func sessions(now: Date = .now) -> [StudySession] {
+        let calendar = Calendar.studyCalendar
+        let subjectData = [
+            ("英語", "長文問題を解いた", 80),
+            ("数学", "数列を復習", 65),
+            ("国語", "古文単語を確認", 45),
+            ("理科", "化学の演習", 70),
+            ("情報", "アルゴリズム", 50)
+        ]
+        let offsets = Array(0..<12) + [14, 17, 20]
+
+        return offsets.enumerated().compactMap { index, offset in
+            guard let day = calendar.date(byAdding: .day, value: -offset, to: now),
+                  let start = calendar.date(bySettingHour: 18 + (index % 2), minute: 10, second: 0, of: day) else {
+                return nil
+            }
+            let item = subjectData[index % subjectData.count]
+            return StudySession(
+                id: uuid("D1000000-0000-4000-8000-\(String(format: "%012d", index + 1))"),
+                subject: item.0,
+                memo: item.1,
+                startedAt: start,
+                endedAt: start.addingTimeInterval(TimeInterval(item.2 * 60)),
+                mode: index.isMultiple(of: 4) ? .withFriends : .solo,
+                friendName: index.isMultiple(of: 4) ? "あおい" : "",
+                recordingFileName: nil,
+                syncState: .local,
+                visibility: .friends
+            )
+        }
+        .sorted { $0.startedAt > $1.startedAt }
+    }
+
+    static func makePresentationData(from sessions: [StudySession], now: Date = .now) -> PresentationData {
+        let profile = CloudProfile(
+            id: uuid("D2000000-0000-4000-8000-000000000001"),
+            displayName: "はるか",
+            grade: "高校3年生",
+            friendCode: "DEMO2026",
+            avatarEmoji: "✍️",
+            avatarColor: ProfileAvatarColor.rose.rawValue
+        )
+        let friends = [
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000011"), name: "あおい", grade: "高校3年生", accent: .pink, streakDays: 18, isStudying: true, currentSubject: "英語", studyStartedAt: now.addingTimeInterval(-1_500), statusMessage: "長文読解に挑戦中", avatarEmoji: "📚", avatarColor: ProfileAvatarColor.lavender.rawValue, isOnline: true, studyStatus: .studying, totalStudyTime: 183_600),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000012"), name: "はると", grade: "高校2年生", accent: .orange, streakDays: 9, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "一緒に勉強できます", avatarEmoji: "✏️", avatarColor: ProfileAvatarColor.sun.rawValue, isOnline: true, studyStatus: .available, totalStudyTime: 127_800),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000013"), name: "みさき", grade: "高校3年生", accent: .mint, streakDays: 22, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "少し休憩中", avatarEmoji: "🧪", avatarColor: ProfileAvatarColor.mint.rawValue, isOnline: true, studyStatus: .resting, totalStudyTime: 219_900),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000014"), name: "りん", grade: "高校2年生", accent: .indigo, streakDays: 6, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "また明日がんばろう", avatarEmoji: "📝", avatarColor: ProfileAvatarColor.sky.rawValue, isOnline: false, studyStatus: .offline, totalStudyTime: 82_200)
+        ]
+        let authors = [(profile.id, profile.displayName, profile.avatarEmoji)] + friends.map { ($0.id, $0.name, $0.avatarEmoji) }
+        let feed = sessions.prefix(6).enumerated().map { index, session in
+            let author = authors[index % authors.count]
+            return FeedStudySession(session: session, authorID: author.0, authorName: author.1, authorEmoji: author.2, likeCount: 2 + index, isLikedByCurrentUser: index == 1)
+        }
+        let notifications = [
+            CloudInAppNotification(id: uuid("D3000000-0000-4000-8000-000000000001"), kind: "streak", body: "12日連続記録中。今日も一歩ずつ進もう！", createdAt: now.addingTimeInterval(-1_800)),
+            CloudInAppNotification(id: uuid("D3000000-0000-4000-8000-000000000002"), kind: "friend", body: "あおいさんが英語を勉強中です。", createdAt: now.addingTimeInterval(-4_200)),
+            CloudInAppNotification(id: uuid("D3000000-0000-4000-8000-000000000003"), kind: "week", body: "今週の勉強日数が目標まであと1日です。", createdAt: now.addingTimeInterval(-86_400))
+        ]
+        return PresentationData(
+            profile: profile,
+            streak: CloudStreakState(currentDays: 12, bestDays: 12, availableTickets: 1, usedTickets: 0),
+            friends: friends,
+            feed: feed,
+            notifications: notifications
+        )
+    }
+
+    private static func uuid(_ value: String) -> UUID {
+        UUID(uuidString: value)!
     }
 }
 
