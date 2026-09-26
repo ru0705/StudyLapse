@@ -67,6 +67,8 @@ final class ActiveStudySessionRecord {
     var recordingFileName: String?
     var visibilityRawValue: String?
     var pausedAt: Date?
+    // Optional preserves compatibility with sessions saved before AI status checking existed.
+    var focusAnalysisEnabled: Bool?
 
     init(
         id: UUID,
@@ -77,7 +79,8 @@ final class ActiveStudySessionRecord {
         friendName: String,
         recordingFileName: String?,
         visibilityRawValue: String? = "自分のみ",
-        pausedAt: Date? = nil
+        pausedAt: Date? = nil,
+        focusAnalysisEnabled: Bool? = nil
     ) {
         self.id = id
         self.subject = subject
@@ -88,5 +91,6 @@ final class ActiveStudySessionRecord {
         self.recordingFileName = recordingFileName
         self.visibilityRawValue = visibilityRawValue
         self.pausedAt = pausedAt
+        self.focusAnalysisEnabled = focusAnalysisEnabled
     }
 }

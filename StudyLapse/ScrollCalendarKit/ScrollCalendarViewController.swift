@@ -17,6 +17,7 @@ public final class ScrollCalendarViewController: UIViewController {
     var months: [CalendarMonth] = []
     let calendar: Calendar
     let earliestDate: Date?
+    let initialDate: Date
     var firstMonthDate: Date = Date()
     var lastMonthDate: Date = Date()
     private var hasScrolledToInitialMonth = false
@@ -45,12 +46,14 @@ public final class ScrollCalendarViewController: UIViewController {
         memories: [ScrollCalendarMemory],
         calendar: Calendar = .current,
         earliestDate: Date? = nil,
+        initialDate: Date = Date(),
         initialMode: ScrollCalendarDisplayMode = .memories,
         videoPlaybackConfiguration: ScrollCalendarVideoPlaybackConfiguration = .init()
     ) {
         self.memories = memories
         self.calendar = calendar
         self.earliestDate = earliestDate
+        self.initialDate = initialDate
         self.mode = initialMode
         self.videoPlaybackConfiguration = videoPlaybackConfiguration
         super.init(nibName: nil, bundle: nil)
@@ -85,7 +88,8 @@ public final class ScrollCalendarViewController: UIViewController {
         activeVideoIndexPaths.removeAll()
         collectionView.reloadData()
         collectionView.layoutIfNeeded()
-        scrollToCurrentMonth(animated: false)
+        scrollToMonth(containing: initialDate, animated: false)
+        collectionView.alpha = 1
     }
 
     public func setMemories(_ memories: [ScrollCalendarMemory]) {
@@ -131,6 +135,7 @@ public final class ScrollCalendarViewController: UIViewController {
             frame: .zero,
             collectionViewLayout: CalendarLayoutFactory.makeLayout(mode: mode)
         )
+        collectionView.alpha = 0
 
         collectionView.backgroundColor = .systemBackground
         collectionView.showsVerticalScrollIndicator = true

@@ -37,7 +37,11 @@ final class CalendarDayCell: UICollectionViewCell, VideoPlayableCell, UIScrollVi
         let memories = day.memories
         configureThumbnails(memories)
 
-        if !memories.isEmpty {
+        // A memory can exist before its thumbnail has finished generating, or its
+        // video may no longer be available. Keep the date readable on the plain
+        // cell in either case instead of rendering white text on white.
+        let hasVisibleThumbnail = memories.contains { $0.image != nil }
+        if hasVisibleThumbnail {
             dayLabel.textColor = .white
         } else {
             dayLabel.textColor = day.isCurrentMonth ? .label : .tertiaryLabel

@@ -7,6 +7,7 @@ public struct ScrollCalendarView: UIViewControllerRepresentable {
     private let memories: [ScrollCalendarMemory]
     private let calendar: Calendar
     private let earliestDate: Date?
+    private let initialDate: Date
     private let initialMode: ScrollCalendarDisplayMode
     private let videoPlaybackConfiguration: ScrollCalendarVideoPlaybackConfiguration
     private let onSelectMemory: ((ScrollCalendarMemory) -> Void)?
@@ -16,6 +17,7 @@ public struct ScrollCalendarView: UIViewControllerRepresentable {
         memories: [ScrollCalendarMemory],
         calendar: Calendar = .current,
         earliestDate: Date? = nil,
+        initialDate: Date = Date(),
         initialMode: ScrollCalendarDisplayMode = .memories,
         videoPlaybackConfiguration: ScrollCalendarVideoPlaybackConfiguration = .init(),
         onSelectMemory: ((ScrollCalendarMemory) -> Void)? = nil,
@@ -24,6 +26,7 @@ public struct ScrollCalendarView: UIViewControllerRepresentable {
         self.memories = memories
         self.calendar = calendar
         self.earliestDate = earliestDate
+        self.initialDate = initialDate
         self.initialMode = initialMode
         self.videoPlaybackConfiguration = videoPlaybackConfiguration
         self.onSelectMemory = onSelectMemory
@@ -35,6 +38,7 @@ public struct ScrollCalendarView: UIViewControllerRepresentable {
             memories: memories,
             calendar: calendar,
             earliestDate: earliestDate,
+            initialDate: initialDate,
             initialMode: initialMode,
             videoPlaybackConfiguration: videoPlaybackConfiguration
         )

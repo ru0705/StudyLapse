@@ -1,5 +1,53 @@
 {
   "activityEntities" : [
+    "dataSourceMetrics",
+    [
+      {
+        "createdDate" : "2026-09-13T06:20:15Z",
+        "event" : "dataSourceMetrics",
+        "id" : "32D9B076-AE73-4ED1-9E6E-160751F18B86",
+        "subtitle" : "4 Classes, 4 Items",
+        "title" : "Data Summary"
+      },
+      {
+        "createdDate" : "2026-09-13T06:57:32Z",
+        "event" : "dataSourceMetrics",
+        "id" : "B40AF889-43DC-48D9-821F-8246D18F6F6D",
+        "subtitle" : "4 Classes, 4 Items",
+        "title" : "Data Summary"
+      },
+      {
+        "createdDate" : "2026-09-13T06:59:49Z",
+        "event" : "dataSourceMetrics",
+        "id" : "EAD3F734-1D6D-45FA-A09C-B50C57D3AF96",
+        "subtitle" : "4 Classes, 4 Items",
+        "title" : "Data Summary"
+      }
+    ],
+    "dataSourceTrainingStarted",
+    [
+      {
+        "createdDate" : "2026-09-13T06:20:15Z",
+        "event" : "dataSourceTrainingStarted",
+        "id" : "12C6E6D1-777F-4E9D-80CD-80C52B5F4BDE",
+        "subtitle" : "StudyLapsePose 1",
+        "title" : "Used By"
+      },
+      {
+        "createdDate" : "2026-09-13T06:57:32Z",
+        "event" : "dataSourceTrainingStarted",
+        "id" : "D8B97FB4-345C-448C-8B02-6F01D820C6DD",
+        "subtitle" : "StudyLapsePose 1",
+        "title" : "Used By"
+      },
+      {
+        "createdDate" : "2026-09-13T06:59:49Z",
+        "event" : "dataSourceTrainingStarted",
+        "id" : "3F6BD45C-34A1-467E-B8D9-1B65BF27B2D8",
+        "subtitle" : "StudyLapsePose 1",
+        "title" : "Used By"
+      }
+    ],
     "dataSourceCreated",
     [
       {
@@ -14,16 +62,56 @@
   "createdDate" : "2026-07-26T05:20:22Z",
   "dataPathRelativeToProjectURL" : "../Training/",
   "dataResult" : {
+    "classesCount" : 4,
     "createdDate" : "2026-07-26T05:20:22Z",
+    "dataAnalysis" : {
+      "classifierAnalysis" : {
+        "labelStats" : {
+          "away" : 1,
+          "studying_moving" : 4,
+          "studying_still" : 1,
+          "uncertain" : 1
+        }
+      },
+      "issues" : [
+        {
+          "description" : "4 classes found, including studying_moving, studying_still, away.",
+          "severity" : "debug"
+        },
+        {
+          "description" : "This data source has less than 200 action video clips. If you use this data source for training it may be too small for automatic validation. Add more video clips or use a different data source for training.",
+          "severity" : "info"
+        },
+        {
+          "description" : "Smallest class is \"uncertain\" with 1 action video clips.",
+          "severity" : "debug"
+        },
+        {
+          "description" : "Largest class is \"studying_moving\" with 4 action video clips.",
+          "severity" : "debug"
+        }
+      ],
+      "objectDetectorAnalysis" : {
+        "details" : {
+
+        }
+      },
+      "summary" : {
+        "canUseValidation" : 0,
+        "classCount" : 4,
+        "sampleCount" : 7
+      }
+    },
     "dataSourceID" : "B05DDB66-F7FB-42F8-947E-8C7EECCF0CFD",
-    "dataURL" : "file:///Users/kubota/Desktop/%E3%83%86%E3%82%99%E3%82%B9%E3%82%AF%E3%83%88%E3%83%83%E3%83%95%E3%82%9A%20-%20%E3%82%AF%E3%83%9B%E3%82%99%E3%82%BF%E3%81%AEMacBook%20Air/StudyLapse/CoreMLModel/StudyLapsePose/Training/"
+    "dataURL" : "file:///Users/kubota/Desktop/%E3%83%86%E3%82%99%E3%82%B9%E3%82%AF%E3%83%88%E3%83%83%E3%83%95%E3%82%9A%20-%20%E3%82%AF%E3%83%9B%E3%82%99%E3%82%BF%E3%81%AEMacBook%20Air/StudyLapse/CoreMLModel/StudyLapsePose/Training/",
+    "itemsCount" : 7
   },
   "dataURL" : "file:///Users/kubota/Desktop/%E3%83%86%E3%82%99%E3%82%B9%E3%82%AF%E3%83%88%E3%83%83%E3%83%95%E3%82%9A%20-%20%E3%82%AF%E3%83%9B%E3%82%99%E3%82%BF%E3%81%AEMacBook%20Air/StudyLapse/CoreMLModel/StudyLapsePose/Training/",
   "experimentIDs" : [
     "8F8C75B1-7C0C-416B-A214-E5EBD73CCFFA"
   ],
   "id" : "B05DDB66-F7FB-42F8-947E-8C7EECCF0CFD",
-  "modifiedDate" : "2026-07-26T05:20:22Z",
+  "modifiedDate" : "2026-09-13T06:59:49Z",
   "pathType" : 0,
   "preferredFilename" : "Training",
   "title" : "Training",

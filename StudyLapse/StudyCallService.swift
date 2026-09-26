@@ -3,7 +3,7 @@
 //  StudyLapse
 //
 
-import AVFoundation
+@preconcurrency import AVFoundation
 import Combine
 import CoreImage
 import Foundation
@@ -78,6 +78,7 @@ private struct PersistedCallSignal: Codable {
 final class StudyCallService: NSObject, ObservableObject {
     @Published private(set) var state: StudyCallConnectionState = .idle
     @Published var isMuted = false
+    @Published private(set) var isCameraSending = true
     @Published private(set) var cameraPosition: AVCaptureDevice.Position = .front
     @Published private(set) var isSwitchingCamera = false
 
@@ -87,9 +88,15 @@ final class StudyCallService: NSObject, ObservableObject {
     private let factory: RTCPeerConnectionFactory
     private let localAudioTrack: RTCAudioTrack
     private let videoSource: RTCVideoSource
+    /// Uses the same camera source but is never sent to the peer, so recording
+    /// continues while the caller hides their video.
+    private let recordingVideoTrack: RTCVideoTrack
     private let videoCapturer: RTCCameraVideoCapturer
     private let timelapseRecorder = CallTimelapseRecorder()
+    let focusAnalyzer = StudyFocusAnalyzer()
+    private lazy var focusAnalysisRenderer = StudyFocusVideoRenderer(analyzer: focusAnalyzer)
     private var isTimelapseRendererAttached = false
+    private var isFocusAnalysisRendererAttached = false
     private var peerConnection: RTCPeerConnection?
     private var signalPollingTask: Task<Void, Never>?
     private var lastReceivedSignalID: Int64 = 0
@@ -112,6 +119,7 @@ final class StudyCallService: NSObject, ObservableObject {
         factory = RTCPeerConnectionFactory()
         videoSource = factory.videoSource()
         localVideoTrack = factory.videoTrack(with: videoSource, trackId: "studylapse-local-video")
+        recordingVideoTrack = factory.videoTrack(with: videoSource, trackId: "studylapse-recording-video")
         remoteVideoTrack = factory.videoTrack(with: factory.videoSource(), trackId: "studylapse-remote-video")
         localAudioTrack = factory.audioTrack(withTrackId: "studylapse-local-audio")
         videoCapturer = RTCCameraVideoCapturer(delegate: videoSource)
@@ -148,8 +156,10 @@ final class StudyCallService: NSObject, ObservableObject {
 
         configureAudioSession()
         configurePeerConnection()
+        localVideoTrack.isEnabled = isCameraSending
         guard await subscribeToSignals(callID: invite.id) else { return }
         startCamera()
+        startFocusAnalysis()
         state = .waitingForPeer
         startReadyHandshake()
         startConnectionTimeout()
@@ -168,6 +178,13 @@ final class StudyCallService: NSObject, ObservableObject {
         localAudioTrack.isEnabled = !isMuted
     }
 
+    /// Hides video from the peer only. Local time-lapse recording and focus
+    /// analysis remain attached to the separate local recording track.
+    func toggleCameraSending() {
+        isCameraSending.toggle()
+        localVideoTrack.isEnabled = isCameraSending
+    }
+
     func switchCamera() {
         guard !isSwitchingCamera else { return }
         let nextPosition: AVCaptureDevice.Position = cameraPosition == .front ? .back : .front
@@ -177,18 +194,26 @@ final class StudyCallService: NSObject, ObservableObject {
         }
 
         isSwitchingCamera = true
-        videoCapturer.stopCapture { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self else { return }
-            self.videoCapturer.startCapture(with: device, format: format, fps: 24) { [weak self] _ in
-                guard let self else { return }
-                self.cameraPosition = nextPosition
+            await self.videoCapturer.stopCapture()
+            guard !Task.isCancelled else {
                 self.isSwitchingCamera = false
+                return
             }
+            do {
+                try await self.videoCapturer.startCapture(with: device, format: format, fps: 24)
+                self.cameraPosition = nextPosition
+            } catch {
+                self.state = .failed("カメラの切替に失敗しました。")
+            }
+            self.isSwitchingCamera = false
         }
     }
 
     func end() async {
         detachTimelapseRecorder()
+        stopFocusAnalysis()
         await teardown(resetState: true)
     }
 
@@ -197,7 +222,7 @@ final class StudyCallService: NSObject, ObservableObject {
     func startTimelapseRecording() {
         guard !isTimelapseRendererAttached else { return }
         timelapseRecorder.start()
-        localVideoTrack.add(timelapseRecorder)
+        recordingVideoTrack.add(timelapseRecorder)
         isTimelapseRendererAttached = true
     }
 
@@ -208,14 +233,32 @@ final class StudyCallService: NSObject, ObservableObject {
 
     private func detachTimelapseRecorder() {
         guard isTimelapseRendererAttached else { return }
-        localVideoTrack.remove(timelapseRecorder)
+        recordingVideoTrack.remove(timelapseRecorder)
         isTimelapseRendererAttached = false
+    }
+
+    private func startFocusAnalysis() {
+        guard !isFocusAnalysisRendererAttached else { return }
+        focusAnalyzer.start()
+        recordingVideoTrack.add(focusAnalysisRenderer)
+        isFocusAnalysisRendererAttached = true
+    }
+
+    private func stopFocusAnalysis() {
+        guard isFocusAnalysisRendererAttached else {
+            focusAnalyzer.stop()
+            return
+        }
+        recordingVideoTrack.remove(focusAnalysisRenderer)
+        isFocusAnalysisRendererAttached = false
+        focusAnalyzer.stop()
     }
 
     private func teardown(resetState: Bool) async {
         guard !isTearingDown else { return }
         isTearingDown = true
         detachTimelapseRecorder()
+        stopFocusAnalysis()
         signalPollingTask?.cancel()
         signalPollingTask = nil
         readyRetryTask?.cancel()
@@ -235,7 +278,11 @@ final class StudyCallService: NSObject, ObservableObject {
         hasSentOffer = false
         hasSentReady = false
         isTearingDown = false
-        if resetState { state = .idle }
+        if resetState {
+            isCameraSending = true
+            localVideoTrack.isEnabled = true
+            state = .idle
+        }
     }
 
     private func requestMediaAccess() async -> Bool {
@@ -532,9 +579,13 @@ extension StudyCallService: RTCPeerConnectionDelegate {
     }
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didStartReceivingOn transceiver: RTCRtpTransceiver) {}
     nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd rtpReceiver: RTCRtpReceiver, streams: [RTCMediaStream]) {
-        guard let track = rtpReceiver.track as? RTCVideoTrack else { return }
         Task { @MainActor [weak self] in
-            self?.remoteVideoTrack = track
+            guard let self else { return }
+            if let videoTrack = rtpReceiver.track as? RTCVideoTrack {
+                self.remoteVideoTrack = videoTrack
+            } else if let audioTrack = rtpReceiver.track as? RTCAudioTrack {
+                audioTrack.isEnabled = true
+            }
         }
     }
 }
@@ -555,7 +606,10 @@ private enum CallTimelapseRecorderError: LocalizedError {
 
 /// Writes sampled frames from the local WebRTC track to one portrait movie.
 /// A fixed canvas keeps front/back camera changes in the same saved video.
-private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer {
+private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer, @unchecked Sendable {
+    // WebRTC invokes `renderFrame` synchronously on its own threads. Every
+    // mutable recorder property is accessed exclusively on `queue`, and no
+    // mutable reference escapes this type.
     private let queue = DispatchQueue(label: "app.kubota.haruka.StudyLapse.call-timelapse")
     // Fixed 9:16 canvas with a 720px long edge and sampled frames keeps call
     // recordings compact even during long study sessions.
@@ -600,16 +654,19 @@ private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer {
 
             input.markAsFinished()
             writer.finishWriting { [weak self] in
-                let result: Result<URL, Error>
-                if writer.status == .completed {
-                    result = .success(outputURL)
-                } else {
-                    result = .failure(writer.error ?? CallTimelapseRecorderError.writerUnavailable)
-                    try? FileManager.default.removeItem(at: outputURL)
-                }
-                self?.resetWriterState(removeOutput: false)
-                DispatchQueue.main.async {
-                    completion(result)
+                guard let self else { return }
+                self.queue.async {
+                    let result: Result<URL, Error>
+                    if self.writer?.status == .completed {
+                        result = .success(outputURL)
+                    } else {
+                        result = .failure(self.writer?.error ?? CallTimelapseRecorderError.writerUnavailable)
+                        try? FileManager.default.removeItem(at: outputURL)
+                    }
+                    self.resetWriterState(removeOutput: false)
+                    DispatchQueue.main.async {
+                        completion(result)
+                    }
                 }
             }
         }
@@ -623,10 +680,10 @@ private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer {
             return
         }
 
-        let sourceBuffer = cvBuffer.pixelBuffer
+        let sourceBuffer = UncheckedSendablePixelBuffer(cvBuffer.pixelBuffer)
         let rotation = Int(frame.rotation.rawValue)
         queue.async { [weak self] in
-            self?.append(sourceBuffer, rotation: rotation)
+            self?.append(sourceBuffer.value, rotation: rotation)
         }
     }
 
@@ -734,5 +791,15 @@ private final class CallTimelapseRecorder: NSObject, RTCVideoRenderer {
         pixelBufferAdaptor = nil
         outputURL = nil
         didWriteFrame = false
+    }
+}
+
+/// Core Video buffers are reference-counted objects. This wrapper transfers a
+/// frame to the recorder's single serial queue without allowing concurrent use.
+private final class UncheckedSendablePixelBuffer: @unchecked Sendable {
+    let value: CVPixelBuffer
+
+    init(_ value: CVPixelBuffer) {
+        self.value = value
     }
 }

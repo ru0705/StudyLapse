@@ -59,11 +59,69 @@ nonisolated struct CloudFriendRequest: Identifiable, Codable, Sendable {
 
 nonisolated struct CloudFriend: Identifiable, Sendable {
     let profile: CloudProfile
-    let streak: CloudStreakState?
+    let streakDays: Int
     let activeSession: CloudActiveStudySession?
-    let totalStudyTime: TimeInterval
+    let presence: CloudUserPresence?
+    let todayStudyTime: TimeInterval
 
     var id: UUID { profile.id }
+}
+
+/// A home-screen friend snapshot returned by one authorized database call.
+nonisolated struct CloudHomeFriend: Codable, Sendable {
+    let id: UUID
+    let displayName: String
+    let grade: String
+    let friendCode: String
+    let avatarEmoji: String
+    let avatarColor: String
+    let currentDays: Int?
+    let activeSubject: String?
+    let activeMemo: String?
+    let activeStartedAt: Date?
+    let isForeground: Bool?
+    let lastSeenAt: Date?
+    let availabilityStatus: FriendStudyStatus?
+    let todayStudySeconds: Double
+
+    var cloudFriend: CloudFriend {
+        CloudFriend(
+            profile: CloudProfile(id: id, displayName: displayName, grade: grade, friendCode: friendCode, avatarEmoji: avatarEmoji, avatarColor: avatarColor),
+            streakDays: currentDays ?? 0,
+            activeSession: activeSubject.flatMap { subject in
+                guard let activeMemo, let activeStartedAt else { return nil }
+                return CloudActiveStudySession(userId: id, subject: subject, memo: activeMemo, startedAt: activeStartedAt)
+            },
+            presence: isForeground.flatMap { isForeground in
+                guard let lastSeenAt, let availabilityStatus else { return nil }
+                return CloudUserPresence(userId: id, isForeground: isForeground, lastSeenAt: lastSeenAt, updatedAt: lastSeenAt, availabilityStatus: availabilityStatus)
+            },
+            todayStudyTime: todayStudySeconds
+        )
+    }
+}
+
+/// A feed row returned by one authorized database call.
+nonisolated struct CloudHomeFeedItem: Codable, Sendable {
+    let id: UUID
+    let userId: UUID
+    let subject: String
+    let memo: String
+    let startedAt: Date
+    let endedAt: Date
+    let mode: CloudStudyMode
+    let friendName: String
+    let videoPath: String?
+    let thumbnailPath: String?
+    let mediaState: StudySyncState
+    let authorName: String
+    let authorEmoji: String
+    let likeCount: Int
+    let isLikedByCurrentUser: Bool
+
+    var studySession: CloudStudySession {
+        CloudStudySession(id: id, userId: userId, subject: subject, memo: memo, startedAt: startedAt, endedAt: endedAt, mode: mode, friendName: friendName, videoPath: videoPath, thumbnailPath: thumbnailPath, mediaState: mediaState)
+    }
 }
 
 nonisolated struct CloudActiveStudySession: Codable, Sendable {
@@ -119,8 +177,6 @@ nonisolated enum CloudStudyMode: String, Codable, Sendable {
 nonisolated struct CloudStreakState: Codable, Sendable {
     let currentDays: Int
     let bestDays: Int
-    let availableTickets: Int
-    let usedTickets: Int
 }
 
 nonisolated struct CloudCallInvite: Codable, Identifiable, Sendable {
@@ -131,6 +187,7 @@ nonisolated struct CloudCallInvite: Codable, Identifiable, Sendable {
     let createdAt: Date
     let answeredAt: Date?
     let endedAt: Date?
+    let endedByUserId: UUID?
     let expiresAt: Date
     let failureReason: String?
 }
@@ -177,6 +234,11 @@ private nonisolated struct MediaUpdate: Codable, Sendable {
     let mediaState: StudySyncState
 }
 
+private nonisolated struct SessionMediaPaths: Codable, Sendable {
+    let videoPath: String?
+    let thumbnailPath: String?
+}
+
 private nonisolated struct CreateProfileParameters: Codable, Sendable {
     let pDisplayName: String
     let pGrade: String
@@ -189,13 +251,12 @@ private nonisolated struct ProfileUpdatePayload: Codable, Sendable {
     let avatarColor: String
 }
 
-private nonisolated struct FriendshipRow: Codable, Sendable {
-    let friendUserId: UUID
-}
-
 private nonisolated struct FriendCodeParameters: Codable, Sendable {
     let pFriendCode: String
 }
+
+private nonisolated struct HomeFeedParameters: Codable, Sendable { let pLimit: Int }
+private nonisolated struct HomeFriendsParameters: Codable, Sendable { let pTimeZone: String }
 
 private nonisolated struct FriendRequestResponseParameters: Codable, Sendable {
     let pRequestId: UUID
@@ -337,23 +398,11 @@ final class StudyCloudRepository {
     }
 
     func fetchFriends() async throws -> [CloudFriend] {
-        guard let userID = await currentUserID() else { return [] }
-        let relationships: [FriendshipRow] = try await client
-            .from("friendships")
-            .select("friend_user_id")
-            .eq("user_id", value: userID.uuidString)
+        let snapshots: [CloudHomeFriend] = try await client
+            .rpc("fetch_home_friends", params: HomeFriendsParameters(pTimeZone: TimeZone.current.identifier))
             .execute()
             .value
-
-        var result: [CloudFriend] = []
-        for relationship in relationships {
-            guard let profile = try await profile(for: relationship.friendUserId) else { continue }
-            let streak = try await fetchStreak(for: relationship.friendUserId)
-            let activeSession = try await fetchActiveSession(for: relationship.friendUserId)
-            let totalStudyTime = try await fetchTotalStudyTime(for: relationship.friendUserId)
-            result.append(.init(profile: profile, streak: streak, activeSession: activeSession, totalStudyTime: totalStudyTime))
-        }
-        return result.sorted { $0.profile.displayName.localizedStandardCompare($1.profile.displayName) == .orderedAscending }
+        return snapshots.map(\.cloudFriend)
     }
 
     func removeFriend(userID: UUID) async throws {
@@ -479,20 +528,9 @@ final class StudyCloudRepository {
             .value
     }
 
-    func fetchVisibleSessions() async throws -> [CloudStudySession] {
+    func fetchHomeFeed(limit: Int = 40) async throws -> [CloudHomeFeedItem] {
         try await client
-            .from("study_sessions")
-            .select()
-            .order("started_at", ascending: false)
-            .limit(40)
-            .execute()
-            .value
-    }
-
-    func fetchVisibleLikes() async throws -> [CloudSessionLike] {
-        try await client
-            .from("study_session_likes")
-            .select("session_id,user_id")
+            .rpc("fetch_home_feed", params: HomeFeedParameters(pLimit: limit))
             .execute()
             .value
     }
@@ -573,16 +611,11 @@ final class StudyCloudRepository {
             .execute()
     }
 
-    func fetchStreak() async throws -> CloudStreakState? {
-        guard let userID = await currentUserID() else { return nil }
-        return try await fetchStreak(for: userID)
-    }
-
     private func fetchStreak(for userID: UUID) async throws -> CloudStreakState? {
         do {
             return try await client
                 .from("streak_states")
-                .select("current_days,best_days,available_tickets,used_tickets")
+                .select("current_days,best_days")
                 .eq("user_id", value: userID.uuidString)
                 .single()
                 .execute()
@@ -717,6 +750,21 @@ final class StudyCloudRepository {
     }
 
     func deleteSession(id: UUID) async throws {
+        let media: SessionMediaPaths = try await client
+            .from("study_sessions")
+            .select("video_path, thumbnail_path")
+            .eq("id", value: id.uuidString)
+            .single()
+            .execute()
+            .value
+
+        let paths = [media.videoPath, media.thumbnailPath].compactMap { $0 }
+        if !paths.isEmpty {
+            _ = try await client.storage
+                .from(mediaBucket)
+                .remove(paths: paths)
+        }
+
         try await client
             .from("study_sessions")
             .delete()

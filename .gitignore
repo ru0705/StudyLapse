@@ -1,0 +1,9 @@
+# Xcode user-specific state
+*.xcuserdatad/
+
+# Local build outputs
+build/
+DerivedData/
+
+# Finder metadata
+.DS_Store

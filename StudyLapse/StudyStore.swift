@@ -41,7 +41,7 @@ enum StudyReminderScheduler {
             guard let fireDate = calendar.date(from: components), fireDate > Date() else { continue }
 
             let content = UNMutableNotificationContent()
-            content.title = "Study-Lapse"
+            content.title = "StudyLapse"
             let ordinal = calendar.ordinality(of: .day, in: .era, for: date) ?? offset
             let message = ordinal.isMultiple(of: 2)
                 ? "おかえり。まず15分だけ、始めてみよう。"
@@ -249,6 +249,10 @@ struct ActiveStudySession: Codable, Equatable {
     var visibility: StudyLogVisibility = .privateOnly
     // A paused session remains recoverable after the app is backgrounded or terminated.
     var pausedAt: Date? = nil
+    // Nil represents sessions created before the optional, privacy-first AI check existed.
+    var focusAnalysisEnabled: Bool? = nil
+
+    var isFocusAnalysisEnabled: Bool { focusAnalysisEnabled ?? false }
 }
 
 struct FriendProfile: Identifiable {
@@ -265,28 +269,19 @@ struct FriendProfile: Identifiable {
     var avatarColor: String = ProfileAvatarColor.rose.rawValue
     var isOnline: Bool = false
     var studyStatus: FriendStudyStatus = .offline
-    var totalStudyTime: TimeInterval = 0
+    var todayStudyTime: TimeInterval = 0
 
-    var totalStudyTimeText: String {
-        let hours = Int(totalStudyTime) / 3600
-        let minutes = (Int(totalStudyTime) % 3600) / 60
-        return "累計 \(hours)時間\(minutes)分"
+    var todayStudyTimeText: String {
+        let hours = Int(todayStudyTime) / 3600
+        let minutes = (Int(todayStudyTime) % 3600) / 60
+        return "\(hours)時間\(minutes)分"
     }
 }
 
 struct StreakSnapshot {
     var currentDays: Int
     var bestDays: Int
-    var studyDaysThisWeek: Int
-    var earnedTickets: Int
-    var availableTickets: Int
-    var usedTickets: Int
     var isAtRiskToday: Bool
-    var nextMilestone: Int
-    var remainingToNextMilestone: Int
-    var progressToNextMilestone: Double
-    var statusMessage: String
-    var protectionMessage: String
 }
 
 struct SubjectStudyBreakdown: Identifiable {
@@ -337,7 +332,6 @@ final class StudyStore {
     }
     var friends: [FriendProfile] = []
     private(set) var cloudProfile: CloudProfile?
-    private(set) var cloudStreak: CloudStreakState?
     private(set) var cloudErrorMessage: String?
     private(set) var requiresCloudProfileSetup = false
     private(set) var friendRequests: [CloudFriendRequest] = []
@@ -355,7 +349,7 @@ final class StudyStore {
     private(set) var inAppNotifications: [CloudInAppNotification] = []
     private(set) var profileThemeColor = ProfileThemeColor.rose.rawValue
     private(set) var isRestoringCloudSession = true
-    private(set) var isLoadingSharedData = false
+    private(set) var isLoadingFeed = false
     private(set) var hasAuthenticatedCloudSession = false
     let isDemoMode: Bool
 
@@ -405,15 +399,12 @@ final class StudyStore {
         // Authentication is already stored locally. Do not keep the launch
         // screen up while a network request for the profile is in flight.
         isRestoringCloudSession = false
-        isLoadingSharedData = true
-
         Task { [weak self] in
             guard let self else { return }
             do {
                 self.cloudProfile = try await self.cloudRepository.profile(for: userID)
                 self.requiresCloudProfileSetup = self.cloudProfile == nil
                 guard self.cloudProfile != nil else {
-                    self.isLoadingSharedData = false
                     return
                 }
 
@@ -425,10 +416,8 @@ final class StudyStore {
                 async let notifications: Void = self.refreshInAppNotifications()
                 _ = await (cloudData, subjects, friends, feed, notifications)
                 await self.beginCallMonitoring()
-                self.isLoadingSharedData = false
             } catch {
                 self.cloudErrorMessage = error.localizedDescription
-                self.isLoadingSharedData = false
             }
         }
     }
@@ -484,7 +473,6 @@ final class StudyStore {
             callHeartbeatTask?.cancel()
             presenceHeartbeatTask?.cancel()
             cloudProfile = nil
-            cloudStreak = nil
             friends = []
             friendRequests = []
             feedSessions = []
@@ -507,7 +495,6 @@ final class StudyStore {
         requiresCloudProfileSetup = cloudProfile == nil
         guard cloudProfile != nil else { return }
 
-        isLoadingSharedData = true
         async let cloudData: Void = refreshCloudData()
         async let subjects: Void = refreshSubjects()
         async let friends: Void = refreshFriendData()
@@ -515,7 +502,6 @@ final class StudyStore {
         async let notifications: Void = refreshInAppNotifications()
         _ = await (cloudData, subjects, friends, feed, notifications)
         await beginCallMonitoring()
-        isLoadingSharedData = false
     }
 
     func createCloudProfile(displayName: String, grade: String) async {
@@ -534,7 +520,6 @@ final class StudyStore {
             )
             requiresCloudProfileSetup = false
             cloudErrorMessage = nil
-            await syncLocalHistory()
             await refreshCloudData()
             await refreshSubjects()
             await refreshFriendData()
@@ -610,13 +595,13 @@ final class StudyStore {
             )
             var loadedFriends: [FriendProfile] = []
             for friend in cloudFriends {
-                let presence = try await cloudRepository.fetchPresence(for: friend.profile.id)
+                let presence = friend.presence
                 loadedFriends.append(FriendProfile(
                     id: friend.profile.id,
                     name: friend.profile.displayName,
                     grade: friend.profile.grade,
                     accent: Self.accentColor(for: friend.profile.id),
-                    streakDays: friend.streak?.currentDays ?? 0,
+                    streakDays: friend.streakDays,
                     isStudying: presence?.effectiveStudyStatus == .studying || friend.activeSession != nil,
                     currentSubject: friend.activeSession?.subject,
                     studyStartedAt: friend.activeSession?.startedAt,
@@ -625,7 +610,7 @@ final class StudyStore {
                     avatarColor: ProfileAvatarColor.normalized(friend.profile.avatarColor),
                     isOnline: presence?.isOnline ?? false,
                     studyStatus: presence?.effectiveStudyStatus ?? .offline,
-                    totalStudyTime: friend.totalStudyTime
+                    todayStudyTime: friend.todayStudyTime
                 ))
             }
             friends = loadedFriends
@@ -643,10 +628,11 @@ final class StudyStore {
             return
         }
 
-        await refreshCloudData()
-        await refreshFriendData()
-        await refreshFeed()
-        await refreshInAppNotifications()
+        async let cloudData: Void = refreshCloudData()
+        async let friends: Void = refreshFriendData()
+        async let feed: Void = refreshFeed()
+        async let notifications: Void = refreshInAppNotifications()
+        _ = await (cloudData, friends, feed, notifications)
     }
 
     func refreshFeed() async {
@@ -656,47 +642,40 @@ final class StudyStore {
             return
         }
 
+        isLoadingFeed = true
+        defer { isLoadingFeed = false }
         do {
-            let (remoteSessions, likes) = try await (cloudRepository.fetchVisibleSessions(), cloudRepository.fetchVisibleLikes())
-            var profiles: [UUID: CloudProfile] = [:]
-            for userID in Set(remoteSessions.map(\.userId)) {
-                if let profile = try await cloudRepository.profile(for: userID) {
-                    profiles[userID] = profile
-                }
-            }
-            for remoteSession in remoteSessions {
-                guard let videoPath = remoteSession.videoPath else { continue }
-                remoteMediaURLs[remoteSession.id] = try? await cloudRepository.playableURL(for: videoPath)
-            }
-            let likesBySession = Dictionary(grouping: likes, by: \.sessionId)
+            let remoteItems = try await cloudRepository.fetchHomeFeed()
             let localSessionIDs = Set(sessions.map(\.id))
-            let remoteSessionsByID = Dictionary(uniqueKeysWithValues: remoteSessions.map { ($0.id, $0) })
-            var refreshedFeed = remoteSessions
+            let remoteSessionsByID = Dictionary(uniqueKeysWithValues: remoteItems.map { ($0.id, $0) })
+            var refreshedFeed = remoteItems
                 .filter { !localSessionIDs.contains($0.id) }
                 .map { remote in
-                let profile = profiles[remote.userId]
-                let relatedLikes = likesBySession[remote.id] ?? []
                 return FeedStudySession(
-                    session: remote.studySession,
+                    session: remote.studySession.studySession,
                     authorID: remote.userId,
-                    authorName: remote.userId == currentUserID
-                        ? (profile?.displayName ?? cloudProfile?.displayName ?? "")
-                        : (profile?.displayName ?? ""),
-                    authorEmoji: profile?.avatarEmoji ?? "",
-                    likeCount: relatedLikes.count,
-                    isLikedByCurrentUser: relatedLikes.contains { $0.userId == currentUserID }
+                    authorName: remote.authorName,
+                    authorEmoji: remote.authorEmoji,
+                    likeCount: remote.likeCount,
+                    isLikedByCurrentUser: remote.isLikedByCurrentUser
                 )
             }
-            refreshedFeed.append(contentsOf: sessions.map { session in
+            refreshedFeed.append(contentsOf: sessions.compactMap { session in
                 let remoteSession = remoteSessionsByID[session.id]
-                let relatedLikes = likesBySession[session.id] ?? []
+                // Records made before an account/profile exists stay local to this device.
+                // Only cloud-backed records, or a newly created public record currently
+                // waiting to upload, belong in Everyone's Log.
+                guard remoteSession != nil ||
+                        (session.visibility == .friends && session.syncState != .local) else {
+                    return nil
+                }
                 return FeedStudySession(
                     session: session,
                     authorID: remoteSession?.userId ?? currentUserID,
-                    authorName: cloudProfile?.displayName ?? "",
-                    authorEmoji: cloudProfile?.avatarEmoji ?? "",
-                    likeCount: relatedLikes.count,
-                    isLikedByCurrentUser: relatedLikes.contains { $0.userId == currentUserID }
+                    authorName: remoteSession?.authorName ?? cloudProfile?.displayName ?? "",
+                    authorEmoji: remoteSession?.authorEmoji ?? cloudProfile?.avatarEmoji ?? "",
+                    likeCount: remoteSession?.likeCount ?? 0,
+                    isLikedByCurrentUser: remoteSession?.isLikedByCurrentUser ?? false
                 )
             })
             feedSessions = refreshedFeed.sorted { $0.session.startedAt > $1.session.startedAt }
@@ -816,7 +795,6 @@ final class StudyStore {
             activeSession = nil
             cloudProfile = nil
             hasAuthenticatedCloudSession = false
-            cloudStreak = nil
             friends = []
             friendRequests = []
             feedSessions = []
@@ -895,6 +873,7 @@ final class StudyStore {
             callErrorMessage = "すでに通話中です。"
             return
         }
+
         do {
             activeCall = try await cloudRepository.createCallInvite(calleeUserID: friend.id)
             callErrorMessage = nil
@@ -931,15 +910,43 @@ final class StudyStore {
         if !["declined", "cancelled", "ended", "failed"].contains(activeCall.status) {
             let status = activeCall.status == "ringing" ? "cancelled" : "ended"
             do {
-                _ = try await cloudRepository.updateCallInviteStatus(callID: activeCall.id, status: status)
+                self.activeCall = try await cloudRepository.updateCallInviteStatus(callID: activeCall.id, status: status)
             } catch {
                 callErrorMessage = Self.callErrorMessage(for: error)
+                return
             }
         }
         self.activeCall = nil
         callHeartbeatTask?.cancel()
         callHeartbeatTask = nil
         await restoreStudyStatusAfterCall()
+    }
+    func markActiveCallFailed(reason: String) async {
+        guard let activeCall, activeCall.status == "accepted" else { return }
+        do {
+            self.activeCall = try await cloudRepository.updateCallInviteStatus(
+                callID: activeCall.id,
+                status: "failed",
+                failureReason: reason
+            )
+        } catch {
+            callErrorMessage = Self.callErrorMessage(for: error)
+
+        }
+    }
+    func callCompletionMessage(for invite: CloudCallInvite) -> String? {
+        switch invite.status {
+        case "failed":
+            return "通信が切断されたため、勉強通話を終了しました。"
+        case "ended":
+            guard invite.endedByUserId != cloudProfile?.id else {
+                return "勉強通話を終了しました。"
+            }
+            let name = friends.first { $0.id == invite.endedByUserId }?.name ?? "フレンド"
+            return "\(name)さんが勉強通話を終了しました。"
+        default:
+            return nil
+        }
     }
 
     private func refreshCallState() async {
@@ -970,7 +977,7 @@ final class StudyStore {
                 if ["declined", "cancelled", "ended", "failed"].contains(updated.status) {
                     // Keep the call screen alive long enough to save this participant's own timelapse.
                     // `StudyCallScreen` observes the terminal status and opens its save sheet.
-                    if updated.status == "ended", activeSession?.mode == .withFriends {
+                    if ["ended", "failed"].contains(updated.status), activeSession?.mode == .withFriends {
                         self.activeCall = updated
                         return
                     }
@@ -978,7 +985,9 @@ final class StudyStore {
                     callHeartbeatTask?.cancel()
                     callHeartbeatTask = nil
                     await restoreStudyStatusAfterCall()
-                    if updated.status != "ended" { callErrorMessage = "通話は終了しました。" }
+                    if let message = callCompletionMessage(for: updated) {
+                        callErrorMessage = message
+                    }
                 }
             }
         } catch {
@@ -1028,11 +1037,26 @@ final class StudyStore {
         return "\(hours)時間\(minutes)分"
     }
 
-    var streakSnapshot: StreakSnapshot {
-        if let cloudStreak, isCloudSyncEnabled {
-            return cloudStreakSnapshot(cloudStreak)
+    var todayStudyTime: TimeInterval {
+        let calendar = Calendar.studyCalendar
+        let startOfToday = calendar.startOfDay(for: Date())
+        var total = totalStudyTime(on: startOfToday)
+
+        if let activeSession {
+            let activeEnd = activeSession.pausedAt ?? Date()
+            let activeStart = max(activeSession.startedAt, startOfToday)
+            total += max(0, activeEnd.timeIntervalSince(activeStart))
         }
 
+        return total
+    }
+
+    var todayStudyHoursText: String {
+        let hours = Int(todayStudyTime) / 3600
+        let minutes = (Int(todayStudyTime) % 3600) / 60
+        return "\(hours)時間\(minutes)分"
+    }
+    var streakSnapshot: StreakSnapshot {
         let calendar = Calendar.studyCalendar
         let studiedDays = uniqueStudiedDays()
         let today = calendar.startOfDay(for: Date())
@@ -1040,46 +1064,12 @@ final class StudyStore {
         let studiedYesterday = studiedDays.contains(calendar.date(byAdding: .day, value: -1, to: today) ?? today)
         let isAtRiskToday = !studiedToday && studiedYesterday
 
-        let current = protectedCurrentStreak(using: studiedDays)
+        let current = currentStreak(using: studiedDays)
         let best = bestStreak(using: studiedDays)
-        let weekDays = studyDaysThisWeek(using: studiedDays)
-        let earned = earnedTicketCount(using: studiedDays)
-        let nextMilestone = max(((max(current.days, 0) / 7) + 1) * 7, 7)
-        let remaining = max(nextMilestone - current.days, 0)
-        let progressBase = current.days % 7
-        let progress = remaining == 0 ? 1.0 : Double(progressBase) / 7.0
-
-        let statusMessage: String
-        if current.days == 0 {
-            statusMessage = "今日の1回目を始めてストリークを作ろう"
-        } else if remaining == 0 {
-            statusMessage = "\(nextMilestone - 7)日達成！次は\(nextMilestone)日を目指そう"
-        } else {
-            statusMessage = "あと\(remaining)日で\(nextMilestone)日達成"
-        }
-
-        let protectionMessage: String
-        if current.usedTickets > 0 {
-            protectionMessage = "保護チケットを\(current.usedTickets)枚使って継続中"
-        } else if earned == 0 {
-            protectionMessage = "7日連続で保護チケットを獲得"
-        } else {
-            protectionMessage = "保護チケット \(earned)枚"
-        }
-
         return StreakSnapshot(
-            currentDays: current.days,
+            currentDays: current,
             bestDays: best,
-            studyDaysThisWeek: weekDays,
-            earnedTickets: earned,
-            availableTickets: max(earned - current.usedTickets, 0),
-            usedTickets: current.usedTickets,
-            isAtRiskToday: isAtRiskToday,
-            nextMilestone: nextMilestone,
-            remainingToNextMilestone: remaining,
-            progressToNextMilestone: progress,
-            statusMessage: statusMessage,
-            protectionMessage: protectionMessage
+            isAtRiskToday: isAtRiskToday
         )
     }
 
@@ -1338,7 +1328,13 @@ final class StudyStore {
     }
 
     @discardableResult
-    func startSession(subject: String, memo: String, mode: StudyMode, friendName: String) -> Bool {
+    func startSession(
+        subject: String,
+        memo: String,
+        mode: StudyMode,
+        friendName: String,
+        focusAnalysisEnabled: Bool = false
+    ) -> Bool {
         guard activeSession == nil else { return false }
 
         let newActiveSession = ActiveStudySession(
@@ -1348,7 +1344,8 @@ final class StudyStore {
             startedAt: Date(),
             mode: mode,
             friendName: friendName,
-            recordingFileName: nil
+            recordingFileName: nil,
+            focusAnalysisEnabled: focusAnalysisEnabled
         )
 
         deleteExistingActiveRecords()
@@ -1488,7 +1485,6 @@ final class StudyStore {
 
         let demo = DemoDataSeeder.makePresentationData(from: sessions)
         cloudProfile = demo.profile
-        cloudStreak = demo.streak
         friends = demo.friends
         feedSessions = demo.feed
         inAppNotifications = demo.notifications
@@ -1670,17 +1666,10 @@ final class StudyStore {
             }
 
             replaceLocalSession(with: updatedSession)
-            cloudStreak = try await cloudRepository.fetchStreak()
             cloudErrorMessage = nil
         } catch {
             markSessionSyncFailed(id: session.id, message: error.localizedDescription)
             cloudErrorMessage = "動画をクラウドへ同期できませんでした。端末には保存されているため、通信を確認してアプリを開き直してください。"
-        }
-    }
-
-    private func syncLocalHistory() async {
-        for session in sessions where session.syncState != .synced {
-            await syncFinishedSession(session)
         }
     }
 
@@ -1711,7 +1700,6 @@ final class StudyStore {
                 guard let path = session.remoteVideoPath else { continue }
                 remoteMediaURLs[session.id] = try? await cloudRepository.playableURL(for: path)
             }
-            cloudStreak = try await cloudRepository.fetchStreak()
         } catch {
             cloudErrorMessage = error.localizedDescription
         }
@@ -1724,38 +1712,6 @@ final class StudyStore {
             record.syncStateRawValue = state.rawValue
             saveContext()
         }
-    }
-
-    private func cloudStreakSnapshot(_ streak: CloudStreakState) -> StreakSnapshot {
-        let current = streak.currentDays
-        let nextMilestone = max(((max(current, 0) / 7) + 1) * 7, 7)
-        let remaining = max(nextMilestone - current, 0)
-        let progress = Double(current % 7) / 7.0
-        let studiedDays = uniqueStudiedDays()
-        let calendar = Calendar.studyCalendar
-        let today = calendar.startOfDay(for: Date())
-        let isAtRiskToday = !studiedDays.contains(today) && studiedDays.contains(
-            calendar.date(byAdding: .day, value: -1, to: today) ?? today
-        )
-
-        return StreakSnapshot(
-            currentDays: current,
-            bestDays: streak.bestDays,
-            studyDaysThisWeek: studyDaysThisWeek(using: studiedDays),
-            earnedTickets: streak.availableTickets + streak.usedTickets,
-            availableTickets: streak.availableTickets,
-            usedTickets: streak.usedTickets,
-            isAtRiskToday: isAtRiskToday,
-            nextMilestone: nextMilestone,
-            remainingToNextMilestone: remaining,
-            progressToNextMilestone: progress,
-            statusMessage: current == 0
-                ? "今日の1回目を始めてストリークを作ろう"
-                : "あと\(remaining)日で\(nextMilestone)日達成",
-            protectionMessage: streak.availableTickets > 0
-                ? "保護チケット \(streak.availableTickets)枚"
-                : "7日連続で保護チケットを獲得"
-        )
     }
 
     private func localRecordingURL(for session: StudySession) -> URL? {
@@ -1817,39 +1773,9 @@ final class StudyStore {
         return best
     }
 
-    private func studyDaysThisWeek(using studiedDays: [Date]) -> Int {
-        let calendar = Calendar.studyCalendar
-        guard let weekInterval = calendar.dateInterval(of: .weekOfYear, for: Date()) else { return 0 }
-        return studiedDays.filter { weekInterval.contains($0) }.count
-    }
-
-    private func earnedTicketCount(using studiedDays: [Date]) -> Int {
-        let calendar = Calendar.studyCalendar
-        guard let first = studiedDays.first else { return 0 }
-
-        var totalTickets = 0
-        var currentRun = 1
-        var previous = first
-
-        for day in studiedDays.dropFirst() {
-            let difference = calendar.dateComponents([.day], from: day, to: previous).day ?? 0
-            if difference == 1 {
-                currentRun += 1
-            } else {
-                totalTickets += currentRun / 7
-                currentRun = 1
-            }
-            previous = day
-        }
-
-        totalTickets += currentRun / 7
-        return totalTickets
-    }
-
-    private func protectedCurrentStreak(using studiedDays: [Date]) -> (days: Int, usedTickets: Int) {
+    private func currentStreak(using studiedDays: [Date]) -> Int {
         let calendar = Calendar.studyCalendar
         let studiedSet = Set(studiedDays)
-        let earnedTickets = earnedTicketCount(using: studiedDays)
         let today = calendar.startOfDay(for: Date())
 
         let startDay: Date
@@ -1859,22 +1785,14 @@ final class StudyStore {
                   studiedSet.contains(yesterday) {
             startDay = yesterday
         } else {
-            return (0, 0)
+            return 0
         }
 
         var currentDay = startDay
         var streak = 0
-        var usedTickets = 0
 
-        while true {
-            if studiedSet.contains(currentDay) {
-                streak += 1
-            } else if usedTickets < earnedTickets {
-                streak += 1
-                usedTickets += 1
-            } else {
-                break
-            }
+        while studiedSet.contains(currentDay) {
+            streak += 1
 
             guard let previousDay = calendar.date(byAdding: .day, value: -1, to: currentDay) else {
                 break
@@ -1882,7 +1800,7 @@ final class StudyStore {
             currentDay = previousDay
         }
 
-        return (streak, usedTickets)
+        return streak
     }
 }
 
@@ -1892,7 +1810,6 @@ private enum DemoDataSeeder {
 
     struct PresentationData {
         let profile: CloudProfile
-        let streak: CloudStreakState
         let friends: [FriendProfile]
         let feed: [FeedStudySession]
         let notifications: [CloudInAppNotification]
@@ -2011,10 +1928,10 @@ private enum DemoDataSeeder {
             avatarColor: ProfileAvatarColor.rose.rawValue
         )
         let friends = [
-            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000011"), name: "あおい", grade: "高校3年生", accent: .pink, streakDays: 18, isStudying: true, currentSubject: "英語", studyStartedAt: now.addingTimeInterval(-1_500), statusMessage: "長文読解に挑戦中", avatarEmoji: "📚", avatarColor: ProfileAvatarColor.lavender.rawValue, isOnline: true, studyStatus: .studying, totalStudyTime: 183_600),
-            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000012"), name: "はると", grade: "高校2年生", accent: .orange, streakDays: 9, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "一緒に勉強できます", avatarEmoji: "✏️", avatarColor: ProfileAvatarColor.sun.rawValue, isOnline: true, studyStatus: .available, totalStudyTime: 127_800),
-            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000013"), name: "みさき", grade: "高校3年生", accent: .mint, streakDays: 22, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "少し休憩中", avatarEmoji: "🧪", avatarColor: ProfileAvatarColor.mint.rawValue, isOnline: true, studyStatus: .resting, totalStudyTime: 219_900),
-            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000014"), name: "りん", grade: "高校2年生", accent: .indigo, streakDays: 6, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "また明日がんばろう", avatarEmoji: "📝", avatarColor: ProfileAvatarColor.sky.rawValue, isOnline: false, studyStatus: .offline, totalStudyTime: 82_200)
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000011"), name: "あおい", grade: "高校3年生", accent: .pink, streakDays: 18, isStudying: true, currentSubject: "英語", studyStartedAt: now.addingTimeInterval(-1_500), statusMessage: "長文読解に挑戦中", avatarEmoji: "📚", avatarColor: ProfileAvatarColor.lavender.rawValue, isOnline: true, studyStatus: .studying, todayStudyTime: 5_400),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000012"), name: "はると", grade: "高校2年生", accent: .orange, streakDays: 9, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "一緒に勉強できます", avatarEmoji: "✏️", avatarColor: ProfileAvatarColor.sun.rawValue, isOnline: true, studyStatus: .available, todayStudyTime: 3_600),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000013"), name: "みさき", grade: "高校3年生", accent: .mint, streakDays: 22, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "少し休憩中", avatarEmoji: "🧪", avatarColor: ProfileAvatarColor.mint.rawValue, isOnline: true, studyStatus: .resting, todayStudyTime: 2_700),
+            FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000014"), name: "りん", grade: "高校2年生", accent: .indigo, streakDays: 6, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "また明日がんばろう", avatarEmoji: "📝", avatarColor: ProfileAvatarColor.sky.rawValue, isOnline: false, studyStatus: .offline, todayStudyTime: 0)
         ]
         let authors = [(profile.id, profile.displayName, profile.avatarEmoji)] + friends.map { ($0.id, $0.name, $0.avatarEmoji) }
         let feed = sessions.prefix(6).enumerated().map { index, session in
@@ -2028,7 +1945,6 @@ private enum DemoDataSeeder {
         ]
         return PresentationData(
             profile: profile,
-            streak: CloudStreakState(currentDays: 12, bestDays: 12, availableTickets: 1, usedTickets: 0),
             friends: friends,
             feed: feed,
             notifications: notifications
@@ -2087,7 +2003,8 @@ extension ActiveStudySessionRecord {
             friendName: activeSession.friendName,
             recordingFileName: activeSession.recordingFileName,
             visibilityRawValue: activeSession.visibility.rawValue,
-            pausedAt: activeSession.pausedAt
+            pausedAt: activeSession.pausedAt,
+            focusAnalysisEnabled: activeSession.focusAnalysisEnabled
         )
     }
 
@@ -2101,7 +2018,8 @@ extension ActiveStudySessionRecord {
             friendName: friendName,
             recordingFileName: recordingFileName,
             visibility: StudyLogVisibility(rawValue: visibilityRawValue ?? StudyLogVisibility.privateOnly.rawValue) ?? .privateOnly,
-            pausedAt: pausedAt
+            pausedAt: pausedAt,
+            focusAnalysisEnabled: focusAnalysisEnabled
         )
     }
 }

@@ -8,6 +8,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -41,18 +42,25 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var errorMessage: String?
     @Published private(set) var cameraPosition: AVCaptureDevice.Position = .back
     @Published private(set) var isSwitchingCamera = false
+    @Published private(set) var isCameraCapturePaused = false
+    @Published private(set) var isCameraCaptureTransitioning = false
 
     let session = AVCaptureSession()
 
     private let sessionQueue = DispatchQueue(label: "app.kubota.haruka.StudyLapse.camera")
+    private let focusFrameQueue = DispatchQueue(label: "app.kubota.haruka.StudyLapse.camera.focus-frames", qos: .userInitiated)
     private let movieOutput = AVCaptureMovieFileOutput()
+    private let videoDataOutput = AVCaptureVideoDataOutput()
+    let focusAnalyzer = StudyFocusAnalyzer()
     private var isConfigured = false
+    private var isFocusAnalysisEnabled = false
     private var pendingCompletion: ((Result<URL, Error>) -> Void)?
     private var pendingAutoStart = false
     private var currentVideoInput: AVCaptureDeviceInput?
     private var recordedSegmentURLs: [URL] = []
     private var pendingCameraPosition: AVCaptureDevice.Position?
     private var isPausingForBackground = false
+    private var isPausingCameraCapture = false
 
     func prepare(shouldAutoStartRecording: Bool = false) {
         pendingAutoStart = shouldAutoStartRecording
@@ -106,17 +114,60 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
             self.pendingCompletion = completion
 
             guard self.movieOutput.isRecording else {
-                let error = CameraRecorderError.notRecording
                 let pendingCompletion = self.pendingCompletion
                 self.pendingCompletion = nil
-                self.publish { recorder in
-                    recorder.errorMessage = error.localizedDescription
+                let sourceURLs = self.recordedSegmentURLs
+                self.recordedSegmentURLs.removeAll(keepingCapacity: false)
+                guard !sourceURLs.isEmpty else {
+                    self.publish { recorder in
+                        recorder.isRecording = false
+                        recorder.errorMessage = nil
+                    }
+                    pendingCompletion?(.failure(CameraRecorderError.noRecordedSegments))
+                    return
                 }
-                pendingCompletion?(.failure(error))
+                self.finalizeRecording(from: sourceURLs, completion: pendingCompletion)
                 return
             }
 
             self.movieOutput.stopRecording()
+        }
+    }
+
+    /// Stops or resumes physical camera capture without stopping the study timer.
+    /// Paused intervals are deliberately excluded from the saved time-lapse.
+    func toggleCameraCapture() {
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isCameraCaptureTransitioning else { return }
+
+            if self.movieOutput.isRecording {
+                self.isPausingCameraCapture = true
+                self.publish { recorder in
+                    recorder.isCameraCaptureTransitioning = true
+                    recorder.errorMessage = nil
+                }
+                self.movieOutput.stopRecording()
+                return
+            }
+
+            self.publish { recorder in
+                recorder.isCameraCaptureTransitioning = true
+                recorder.errorMessage = nil
+            }
+            do {
+                try self.configureSessionIfNeededLocked()
+                self.startSessionIfNeededLocked()
+                try self.startRecordingLocked()
+                self.publish { recorder in
+                    recorder.isCameraCapturePaused = false
+                    recorder.isCameraCaptureTransitioning = false
+                }
+            } catch {
+                self.publish { recorder in
+                    recorder.isCameraCaptureTransitioning = false
+                    recorder.errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -141,6 +192,24 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.stopSessionLocked()
+            self.publish { recorder in
+                recorder.isCameraCapturePaused = false
+                recorder.isCameraCaptureTransitioning = false
+            }
+        }
+    }
+
+    func startFocusAnalysis() {
+        sessionQueue.async { [weak self] in
+            self?.isFocusAnalysisEnabled = true
+            self?.focusAnalyzer.start()
+        }
+    }
+
+    func stopFocusAnalysis() {
+        sessionQueue.async { [weak self] in
+            self?.isFocusAnalysisEnabled = false
+            self?.focusAnalyzer.stop()
         }
     }
 
@@ -210,6 +279,14 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
 
             if session.canAddOutput(movieOutput) {
                 session.addOutput(movieOutput)
+            } else {
+                throw CameraRecorderError.cannotAddOutput
+            }
+
+            videoDataOutput.alwaysDiscardsLateVideoFrames = true
+            videoDataOutput.setSampleBufferDelegate(self, queue: focusFrameQueue)
+            if session.canAddOutput(videoDataOutput) {
+                session.addOutput(videoDataOutput)
             } else {
                 throw CameraRecorderError.cannotAddOutput
             }
@@ -314,6 +391,7 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
             recorder.errorMessage = nil
             recorder.latestRecordingURL = nil
             recorder.isRecording = true
+            recorder.isCameraCapturePaused = false
         }
     }
 
@@ -402,31 +480,39 @@ final class CameraRecorder: NSObject, ObservableObject, @unchecked Sendable {
         )
 
         let scale = targetSeconds / sourceSeconds
-        let videoComposition = AVMutableVideoComposition()
-        videoComposition.renderSize = renderSize
-        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
-        var instructions: [AVMutableVideoCompositionInstruction] = []
+        var instructions: [AVVideoCompositionInstruction] = []
         for segment in segments {
             let sourceTransform = try await segment.sourceTrack.load(.preferredTransform)
             let sourceSize = try await segment.sourceTrack.load(.naturalSize)
-            let instruction = AVMutableVideoCompositionInstruction()
-            instruction.timeRange = CMTimeRange(
+            let timeRange = CMTimeRange(
                 start: CMTime(seconds: CMTimeGetSeconds(segment.start) * scale, preferredTimescale: 600),
                 duration: CMTime(seconds: CMTimeGetSeconds(segment.duration) * scale, preferredTimescale: 600)
             )
-            let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: segment.track)
-            layerInstruction.setTransform(
+            var layerConfiguration = AVVideoCompositionLayerInstruction.Configuration(assetTrack: segment.track)
+            layerConfiguration.setTransform(
                 aspectFillTransform(
                     naturalSize: sourceSize,
                     preferredTransform: sourceTransform,
                     renderSize: renderSize
                 ),
-                at: instruction.timeRange.start
+                at: timeRange.start
             )
-            instruction.layerInstructions = [layerInstruction]
+            let layerInstruction = AVVideoCompositionLayerInstruction(configuration: layerConfiguration)
+            let instruction = AVVideoCompositionInstruction(
+                configuration: .init(
+                    layerInstructions: [layerInstruction],
+                    timeRange: timeRange
+                )
+            )
             instructions.append(instruction)
         }
-        videoComposition.instructions = instructions
+        let videoComposition = AVVideoComposition(
+            configuration: .init(
+                frameDuration: CMTime(value: 1, timescale: 30),
+                instructions: instructions,
+                renderSize: renderSize
+            )
+        )
 
         let exportURL = makeFinalOutputURL()
         try? FileManager.default.removeItem(at: exportURL)
@@ -583,6 +669,21 @@ extension CameraRecorder: AVCaptureFileOutputRecordingDelegate {
                 return
             }
 
+            if self.isPausingCameraCapture {
+                self.isPausingCameraCapture = false
+                if error == nil {
+                    self.recordedSegmentURLs.append(outputFileURL)
+                }
+                self.stopSessionLocked()
+                self.publish { recorder in
+                    recorder.isRecording = false
+                    recorder.isCameraCapturePaused = true
+                    recorder.isCameraCaptureTransitioning = false
+                    recorder.errorMessage = error?.localizedDescription
+                }
+                return
+            }
+
             if let nextPosition = self.pendingCameraPosition {
                 self.pendingCameraPosition = nil
                 if let error {
@@ -614,11 +715,11 @@ extension CameraRecorder: AVCaptureFileOutputRecordingDelegate {
             let completion = self.pendingCompletion
             self.pendingCompletion = nil
 
-            if let error {
+            if !Self.recordingFinishedSuccessfully(error) {
                 self.publish { recorder in
                     recorder.isRecording = false
-                    recorder.errorMessage = error.localizedDescription
-                    completion?(.failure(error))
+                    recorder.errorMessage = error?.localizedDescription
+                    completion?(.failure(error ?? CameraRecorderError.notRecording))
                 }
                 return
             }
@@ -628,6 +729,27 @@ extension CameraRecorder: AVCaptureFileOutputRecordingDelegate {
             self.finalizeRecording(from: sourceURLs, completion: completion)
         }
     }
+
+    private static func recordingFinishedSuccessfully(_ error: Error?) -> Bool {
+        guard let error else { return true }
+        return (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool ?? false
+    }
+}
+
+extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard isFocusAnalysisEnabled,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        let orientation: CGImagePropertyOrientation = cameraPosition == .front ? .leftMirrored : .right
+        focusAnalyzer.consume(pixelBuffer: pixelBuffer, orientation: orientation)
+    }
 }
 
 private enum CameraRecorderError: LocalizedError {
@@ -636,6 +758,7 @@ private enum CameraRecorderError: LocalizedError {
     case cannotAddInput
     case cannotAddOutput
     case notRecording
+    case noRecordedSegments
     case videoTrackUnavailable
     case cannotCreateComposition
     case cannotCreateExportSession
@@ -652,6 +775,8 @@ private enum CameraRecorderError: LocalizedError {
             return "録画出力を設定できませんでした。"
         case .notRecording:
             return "録画はまだ開始されていません。"
+        case .noRecordedSegments:
+            return "保存できる録画がありません。"
         case .videoTrackUnavailable:
             return "動画トラックを読み込めませんでした。"
         case .cannotCreateComposition:
