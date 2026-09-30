@@ -21,8 +21,10 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var isShowingStartSheet = false
     @AppStorage("didCompleteStudyLapseOnboarding") private var didCompleteOnboarding = false
+    @AppStorage("didOfferStudyLapseLogin") private var didOfferLogin = false
     @AppStorage("didAcknowledgePrivacyNotice") private var didAcknowledgePrivacyNotice = false
     @State private var isShowingOnboarding = false
+    @State private var isShowingLoginPrompt = false
     @State private var isShowingPrivacyNotice = false
     @State private var hasCompletedLaunchAnimation = false
     @StateObject private var cameraRecorder = CameraRecorder()
@@ -74,6 +76,8 @@ struct ContentView: View {
             }
             if !didCompleteOnboarding {
                 isShowingOnboarding = true
+            } else if !didOfferLogin && !store.hasAuthenticatedCloudSession {
+                isShowingLoginPrompt = true
             } else if !didAcknowledgePrivacyNotice {
                 isShowingPrivacyNotice = true
             }
@@ -108,8 +112,23 @@ struct ContentView: View {
             OnboardingTutorialScreen {
                 didCompleteOnboarding = true
                 isShowingOnboarding = false
-                isShowingPrivacyNotice = true
+                if !didOfferLogin && !store.hasAuthenticatedCloudSession {
+                    isShowingLoginPrompt = true
+                } else if !didAcknowledgePrivacyNotice {
+                    isShowingPrivacyNotice = true
+                }
             }
+        }
+        .sheet(isPresented: $isShowingLoginPrompt) {
+            OnboardingLoginPrompt {
+                didOfferLogin = true
+                isShowingLoginPrompt = false
+                if !didAcknowledgePrivacyNotice {
+                    isShowingPrivacyNotice = true
+                }
+            }
+            .presentationDetents([.medium])
+            .interactiveDismissDisabled()
         }
         .sheet(isPresented: $isShowingPrivacyNotice) {
             InitialPrivacyNoticeSheet {
@@ -156,13 +175,15 @@ private struct OnboardingTutorialScreen: View {
         let symbol: String
         let title: String
         let message: String
+        let videoStart: Double
+        let videoEnd: Double
     }
 
     private let pages = [
-        Page(id: 0, symbol: "sparkles", title: "StudyLapseへようこそ", message: "家での勉強を記録して、毎日の頑張りを残そう。"),
-        Page(id: 1, symbol: "video.fill", title: "まずは勉強を始める", message: "カメラで勉強の様子をタイムラプスとして記録できます。"),
-        Page(id: 2, symbol: "person.2.fill", title: "友達と一緒に集中", message: "フレンドとの勉強通話で、同じ自習室にいる感覚を作ります。"),
-        Page(id: 3, symbol: "calendar", title: "努力を振り返る", message: "カレンダーとログで勉強時間や動画をいつでも見返せます。")
+        Page(id: 0, symbol: "sparkles", title: "StudyLapseへようこそ", message: "家での勉強を記録して、毎日の頑張りを残そう。", videoStart: 0, videoEnd: 13.5),
+        Page(id: 1, symbol: "video.fill", title: "まずは勉強を始める", message: "カメラで勉強の様子をタイムラプスとして記録できます。", videoStart: 13.5, videoEnd: 27),
+        Page(id: 2, symbol: "person.2.fill", title: "友達と一緒に集中", message: "フレンドとの勉強通話で、同じ自習室にいる感覚を作ります。", videoStart: 27, videoEnd: 40.5),
+        Page(id: 3, symbol: "calendar", title: "努力を振り返る", message: "カレンダーとログで勉強時間や動画をいつでも見返せます。", videoStart: 40.5, videoEnd: 54)
     ]
 
     @State private var currentPage = 0
@@ -184,11 +205,10 @@ private struct OnboardingTutorialScreen: View {
                 TabView(selection: $currentPage) {
                     ForEach(pages) { page in
                         VStack(spacing: 24) {
-                            Image(systemName: page.symbol)
-                                .font(.system(size: 58, weight: .medium))
-                                .foregroundStyle(StudyTheme.accent)
-                                .frame(width: 128, height: 128)
-                                .background(StudyTheme.accent.opacity(0.12), in: Circle())
+                            OnboardingVideoView(start: page.videoStart, end: page.videoEnd)
+                                .frame(maxWidth: 250)
+                                .aspectRatio(9.0 / 19.5, contentMode: .fit)
+                                .accessibilityLabel("\(page.title)の紹介動画")
 
                             VStack(spacing: 12) {
                                 Text(page.title)
@@ -226,6 +246,110 @@ private struct OnboardingTutorialScreen: View {
             }
         }
         .interactiveDismissDisabled()
+    }
+}
+
+private struct OnboardingVideoView: View {
+    let start: Double
+    let end: Double
+    @State private var player = AVPlayer(url: Bundle.main.url(forResource: "OnboardingSource", withExtension: "mp4")!)
+    @State private var timeObserver: Any?
+
+    var body: some View {
+        VideoPlayer(player: player)
+            .disabled(true)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .stroke(Color.black.opacity(0.82), lineWidth: 8)
+            }
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(Color.black.opacity(0.9))
+                    .frame(width: 74, height: 18)
+                    .padding(.top, 9)
+            }
+            .shadow(color: .black.opacity(0.2), radius: 18, y: 9)
+            .onAppear {
+                player.seek(to: CMTime(seconds: start, preferredTimescale: 600))
+                player.play()
+                timeObserver = player.addPeriodicTimeObserver(
+                    forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
+                    queue: .main
+                ) { time in
+                    guard time.seconds >= end else { return }
+                    player.seek(to: CMTime(seconds: start, preferredTimescale: 600))
+                    player.play()
+                }
+            }
+            .onDisappear {
+                player.pause()
+                if let timeObserver {
+                    player.removeTimeObserver(timeObserver)
+                }
+                timeObserver = nil
+            }
+    }
+}
+
+private struct OnboardingLoginPrompt: View {
+    @Environment(StudyStore.self) private var store
+    let finish: () -> Void
+    @State private var isSigningIn = false
+
+    var body: some View {
+        VStack(spacing: 20) {
+            Spacer()
+
+            Image(systemName: "person.crop.circle.badge.checkmark")
+                .font(.system(size: 58, weight: .medium))
+                .foregroundStyle(StudyTheme.accent)
+                .frame(width: 112, height: 112)
+                .background(StudyTheme.accent.opacity(0.12), in: Circle())
+
+            VStack(spacing: 10) {
+                Text("フレンド機能をはじめよう")
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                Text("Appleでサインインすると、勉強記録を同期したり、友達と一緒に勉強できます。ログインはあとからでもできます。")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(4)
+            }
+            .padding(.horizontal, 24)
+
+            SignInWithAppleButton(.signIn) { request in
+                isSigningIn = true
+                request.requestedScopes = [.fullName, .email]
+            } onCompletion: { result in
+                guard case let .success(authorization) = result,
+                      let credential = authorization.credential as? ASAuthorizationAppleIDCredential,
+                      let tokenData = credential.identityToken,
+                      let token = String(data: tokenData, encoding: .utf8) else {
+                    isSigningIn = false
+                    return
+                }
+                Task {
+                    await store.authenticateCloudAccount(idToken: token)
+                    isSigningIn = false
+                    finish()
+                }
+            }
+            .signInWithAppleButtonStyle(.black)
+            .frame(height: 50)
+            .padding(.horizontal, 28)
+            .disabled(isSigningIn)
+
+            Button("あとで") {
+                finish()
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+
+            Spacer()
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 20)
     }
 }
 
@@ -313,11 +437,16 @@ private struct HomeScreen: View {
     @State private var isShowingStudyStartHint = false
     @State private var isRefreshing = false
 
+    private var isShowingCallPictureInPicture: Bool {
+        callService != nil && resumeCall != nil
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             ScrollView(showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    if let activeStudyAction,
+                    if !isShowingCallPictureInPicture,
+                       let activeStudyAction,
                        store.activeSession != nil || store.activeCall?.status == "accepted" {
                         Button(action: activeStudyAction) {
                             Label(
@@ -402,39 +531,38 @@ private struct HomeScreen: View {
                         }
 
                         LogSectionFrame {
-                        if store.sessions.isEmpty {
-                            EmptyCard(
-                                title: "まだ記録がありません",
-                                message: "勉強を始めると、ログインしていなくてもここに記録が残ります。"
-                            )
-                        } else {
-                            let ownSessions = Array(store.sessions
-                                .sorted { $0.startedAt > $1.startedAt }
-                                .prefix(6))
-                            LazyVGrid(
-                                columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 2),
-                                spacing: 12
-                            ) {
-                                ForEach(ownSessions) { session in
-                                    LogRow(session: session, layout: .grid)
+                            VStack(spacing: 12) {
+                                if store.sessions.isEmpty {
+                                    EmptyCard(
+                                        title: "まだ記録がありません",
+                                        message: "勉強を始めると、ログインしていなくてもここに記録が残ります。"
+                                    )
+                                } else {
+                                    let ownSessions = Array(store.sessions
+                                        .sorted { $0.startedAt > $1.startedAt }
+                                        .prefix(6))
+                                    LazyVGrid(
+                                        columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top), count: 2),
+                                        spacing: 12
+                                    ) {
+                                        ForEach(ownSessions) { session in
+                                            LogRow(session: session, layout: .grid)
+                                        }
+                                    }
+
+                                    NavigationLink {
+                                        AllMyLogsScreen()
+                                    } label: {
+                                        Text("すべて表示")
+                                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                                            .foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 8)
+                                    }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
-                        }
-                    }
-
-                    if !store.sessions.isEmpty {
-                        NavigationLink {
-                            AllMyLogsScreen()
-                        } label: {
-                            Text("すべて表示")
-                                .font(.system(size: 15, weight: .bold, design: .rounded))
-                                .foregroundStyle(StudyTheme.accent)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .background(StudyTheme.controlBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 22)
@@ -449,19 +577,21 @@ private struct HomeScreen: View {
                 zoomNamespace: zoomNamespace
             )
 
-            Button { isConfirmingSoloStart = true } label: {
-                Image(systemName: "plus")
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 60, height: 60)
-                    .background(StudyTheme.accent, in: Circle())
-                    .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+            if !isShowingCallPictureInPicture {
+                Button { isConfirmingSoloStart = true } label: {
+                    Image(systemName: "plus")
+                        .font(.title2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 60, height: 60)
+                        .background(StudyTheme.accent, in: Circle())
+                        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("勉強を始める")
+                .padding(.trailing, 22)
+                .padding(.bottom, 22)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("勉強を始める")
-            .padding(.trailing, 22)
-            .padding(.bottom, 22)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
 
             if let callService, let resumeCall {
                 InAppCallPictureInPicture(
@@ -823,43 +953,49 @@ private struct StudyCallScreen: View {
                     }
 
                     HStack(spacing: 16) {
-                        Button { callService.toggleMute() } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: callService.isMuted ? "mic.slash.fill" : "mic.fill")
-                                    .frame(width: 48, height: 48)
-                                    .background(callService.isMuted ? StudyTheme.accent.opacity(0.8) : .white.opacity(0.18), in: Circle())
-                                Text(callService.isMuted ? "ミュート中" : "ミュート")
-                                    .font(.caption2.weight(.bold))
-                                    .lineLimit(1)
+                        HStack(spacing: 0) {
+                            Button { callService.toggleMute() } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: callService.isMuted ? "mic.slash.fill" : "mic.fill")
+                                        .frame(width: 48, height: 48)
+                                        .background(callService.isMuted ? StudyTheme.accent.opacity(0.8) : .white.opacity(0.18), in: Circle())
+                                    Text(callService.isMuted ? "ミュート中" : "ミュート")
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                }
                             }
-                        }
-                        .accessibilityLabel(callService.isMuted ? "マイクをオン" : "マイクをミュート")
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel(callService.isMuted ? "マイクをオン" : "マイクをミュート")
 
-                        Button { callService.switchCamera() } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                                    .frame(width: 48, height: 48)
-                                    .background(.white.opacity(0.18), in: Circle())
-                                Text("反転")
-                                    .font(.caption2.weight(.bold))
-                                    .lineLimit(1)
+                            Button { callService.switchCamera() } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: "arrow.triangle.2.circlepath.camera")
+                                        .frame(width: 48, height: 48)
+                                        .background(.white.opacity(0.18), in: Circle())
+                                    Text("反転")
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                }
                             }
-                        }
-                        .disabled(callService.isSwitchingCamera)
-                        .opacity(callService.isSwitchingCamera ? 0.45 : 1)
-                        .accessibilityLabel("内側と外側のカメラを切り替える")
+                            .frame(maxWidth: .infinity)
+                            .disabled(callService.isSwitchingCamera)
+                            .opacity(callService.isSwitchingCamera ? 0.45 : 1)
+                            .accessibilityLabel("内側と外側のカメラを切り替える")
 
-                        Button { callService.toggleCameraSending() } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: callService.isCameraSending ? "video.fill" : "video.slash.fill")
-                                    .frame(width: 48, height: 48)
-                                    .background(callService.isCameraSending ? .white.opacity(0.18) : StudyTheme.accent.opacity(0.8), in: Circle())
-                                Text(callService.isCameraSending ? "カメラを止める" : "カメラを付ける")
-                                    .font(.caption2.weight(.bold))
-                                    .lineLimit(1)
+                            Button { callService.toggleCameraSending() } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: callService.isCameraSending ? "video.fill" : "video.slash.fill")
+                                        .frame(width: 48, height: 48)
+                                        .background(callService.isCameraSending ? .white.opacity(0.18) : StudyTheme.accent.opacity(0.8), in: Circle())
+                                    Text(callService.isCameraSending ? "カメラを止める" : "カメラを付ける")
+                                        .font(.caption2.weight(.bold))
+                                        .lineLimit(1)
+                                }
                             }
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel(callService.isCameraSending ? "カメラを止める" : "カメラを付ける")
                         }
-                        .accessibilityLabel(callService.isCameraSending ? "カメラを止める" : "カメラを付ける")
+                        .frame(maxWidth: .infinity)
 
                         Button(role: .destructive) {
                             endCall()
@@ -973,7 +1109,7 @@ private struct StudyCallScreen: View {
                     store.attachRecordingToActiveSession(fileName: url.lastPathComponent)
                 }
                 finalSubject = store.activeSession?.subject ?? ""
-                finalMemo = store.activeSession?.memo ?? ""
+                finalMemo = StudyMemoInputRule.restricted(store.activeSession?.memo ?? "")
                 isSavingCallRecording = false
                 isShowingFinishSheet = true
             }
@@ -998,8 +1134,9 @@ private struct StudyCallScreen: View {
     private func saveCallSession() {
         guard !isSavingCallRecording else { return }
         isSavingCallRecording = true
+        let memo = StudyMemoInputRule.restricted(finalMemo).trimmingCharacters(in: .whitespacesAndNewlines)
         store.endActiveSession(
-            updatedMemo: finalMemo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : finalMemo,
+            updatedMemo: memo.isEmpty ? nil : memo,
             updatedSubject: finalSubject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "未分類" : finalSubject,
             visibility: finalVisibility
         )
@@ -1642,7 +1779,7 @@ private struct FocusSessionScreen: View {
     }
 
     private func finishSession() {
-        let memo = finalMemo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let memo = StudyMemoInputRule.restricted(finalMemo).trimmingCharacters(in: .whitespacesAndNewlines)
         let subject = finalSubject.trimmingCharacters(in: .whitespacesAndNewlines)
         store.endActiveSession(
             updatedMemo: memo.isEmpty ? nil : memo,
@@ -1812,7 +1949,6 @@ private struct ProfileScreen: View {
     @State private var grade = ""
     @State private var isEditingProfile = false
     @State private var isEditingAvatar = false
-    @State private var editingField: ProfileEditableField?
     @State private var isCopied = false
     @State private var isManagingSubjects = false
 
@@ -1829,17 +1965,13 @@ private struct ProfileScreen: View {
                     .accessibilityHint("タップして絵文字を変更")
 
                     VStack(spacing: 4) {
-                        ProfileEditableText(
-                            text: profile.displayName,
-                            font: .system(size: 28, weight: .bold, design: .rounded),
-                            action: { editingField = .displayName }
-                        )
-                        ProfileEditableText(
-                            text: profile.grade.isEmpty ? "一言を追加" : profile.grade,
-                            font: .system(size: 16, weight: .medium, design: .rounded),
-                            color: .secondary,
-                            action: { editingField = .grade }
-                        )
+                        Text(profile.displayName)
+                            .font(.system(size: 28, weight: .bold, design: .rounded))
+                        if !profile.grade.isEmpty {
+                            Text(profile.grade)
+                                .font(.system(size: 16, weight: .medium, design: .rounded))
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Button("プロフィールを編集") { isEditingProfile = true }
@@ -1968,11 +2100,6 @@ private struct ProfileScreen: View {
         .sheet(isPresented: $isEditingAvatar) {
             if let profile = store.cloudProfile {
                 AvatarEmojiEditorSheet(profile: profile)
-            }
-        }
-        .sheet(item: $editingField) { field in
-            if let profile = store.cloudProfile {
-                ProfileFieldEditorSheet(profile: profile, field: field)
             }
         }
         .sheet(isPresented: $isManagingSubjects) {
@@ -2199,84 +2326,6 @@ private struct SubjectEditorSheet: View {
         case "英語": return SubjectColor.purple.rawValue
         default: return SubjectColor.blue.rawValue
         }
-    }
-}
-
-private enum ProfileEditableField: String, Identifiable {
-    case displayName
-    case grade
-
-    var id: String { rawValue }
-    var title: String { self == .displayName ? "名前を編集" : "一言プロフィールを編集" }
-    var placeholder: String { self == .displayName ? "表示名" : "例: 今日も少しずつ進める" }
-}
-
-private struct ProfileEditableText: View {
-    let text: String
-    let font: Font
-    var color: Color = .primary
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Text(text).font(font)
-                Image(systemName: "pencil")
-                    .font(.caption.weight(.semibold))
-            }
-            .foregroundStyle(color)
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-private struct ProfileFieldEditorSheet: View {
-    @Environment(StudyStore.self) private var store
-    @Environment(\.dismiss) private var dismiss
-    let profile: CloudProfile
-    let field: ProfileEditableField
-    @State private var value: String
-    @FocusState private var isFocused: Bool
-
-    init(profile: CloudProfile, field: ProfileEditableField) {
-        self.profile = profile
-        self.field = field
-        _value = State(initialValue: field == .displayName ? profile.displayName : profile.grade)
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField(field.placeholder, text: $value)
-                    .focused($isFocused)
-                    .textInputAutocapitalization(.words)
-                    .onChange(of: value) { _, newValue in
-                        let limit = field == .displayName ? 10 : 20
-                        guard newValue.count > limit else { return }
-                        value = String(newValue.prefix(limit))
-                    }
-            }
-            .navigationTitle(field.title)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        Task {
-                            await store.updateCloudProfile(
-                                displayName: field == .displayName ? value : profile.displayName,
-                                grade: field == .grade ? value : profile.grade,
-                                avatarEmoji: profile.avatarEmoji,
-                                avatarColor: profile.avatarColor,
-                                themeColor: store.profileThemeColor
-                            )
-                            dismiss()
-                        }
-                    }
-                }
-            }
-            .task { isFocused = true }
-        }
-        .presentationDetents([.height(220)])
     }
 }
 

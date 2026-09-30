@@ -35,6 +35,7 @@
 		C0D00000000000000000001B /* StudyLapsePose.mlmodel in Sources */ = {isa = PBXBuildFile; fileRef = C0D00000000000000000011B /* StudyLapsePose.mlmodel */; };
 		C0D00000000000000000001C /* StudyMemoInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0D00000000000000000011C /* StudyMemoInput.swift */; };
 		C0D00000000000000000001D /* StudyLapseLaunchAnimation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0D00000000000000000011D /* StudyLapseLaunchAnimation.swift */; };
+		C0D00000000000000000001E /* OnboardingSource.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = C0D00000000000000000011E /* OnboardingSource.mp4 */; };
 		F1A000012F00000100000001 /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000022F00000100000001 /* Supabase */; };
 		F2A000012F00000100000001 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = F2A000022F00000100000001 /* WebRTC */; };
 /* End PBXBuildFile section */
@@ -70,6 +71,7 @@
 		C0D00000000000000000011B /* StudyLapsePose.mlmodel */ = {isa = PBXFileReference; lastKnownFileType = file.mlmodel; path = StudyLapsePose.mlmodel; sourceTree = "<group>"; };
 		C0D00000000000000000011C /* StudyMemoInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudyMemoInput.swift; sourceTree = "<group>"; };
 		C0D00000000000000000011D /* StudyLapseLaunchAnimation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudyLapseLaunchAnimation.swift; sourceTree = "<group>"; };
+		C0D00000000000000000011E /* OnboardingSource.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = OnboardingSource.mp4; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -118,6 +120,7 @@
 				C0D00000000000000000011C /* StudyMemoInput.swift */,
 				C0D00000000000000000011D /* StudyLapseLaunchAnimation.swift */,
 				C0D000000000000000000119 /* PrivacyInfo.xcprivacy */,
+				C0D00000000000000000011E /* OnboardingSource.mp4 */,
 				C0D000000000000000000116 /* Assets.xcassets */,
 				C0D000000000000000000117 /* StudyLapse.entitlements */,
 				C0D000000000000000000109 /* ScrollCalendarKit/Cells/CalendarDayCell.swift */,
@@ -212,6 +215,7 @@
 			files = (
 				C0D000000000000000000016 /* Assets.xcassets in Resources */,
 				C0D000000000000000000019 /* PrivacyInfo.xcprivacy in Resources */,
+				C0D00000000000000000001E /* OnboardingSource.mp4 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

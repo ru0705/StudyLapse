@@ -1480,7 +1480,14 @@ final class StudyStore {
             DemoDataSeeder.markSeeded()
         }
 
+        removeUnclassifiedDemoLogs()
         DemoDataSeeder.installBundledMedia(in: recordingDirectory())
+        if DemoDataSeeder.restoreMissingRecordingReferences(
+            in: fetchSessionRecords(),
+            recordingDirectory: recordingDirectory()
+        ) {
+            saveContext()
+        }
         load()
 
         let demo = DemoDataSeeder.makePresentationData(from: sessions)
@@ -1493,6 +1500,19 @@ final class StudyStore {
         studyStatus = .studying
         profileThemeColor = ProfileThemeColor.rose.rawValue
         StudyTheme.activeThemeColor = profileThemeColor
+    }
+
+    private func removeUnclassifiedDemoLogs() {
+        let unclassifiedRecords = fetchSessionRecords().filter { record in
+            let subject = record.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+            return subject.isEmpty || subject == "未分類"
+        }
+        guard !unclassifiedRecords.isEmpty else { return }
+
+        for record in unclassifiedRecords {
+            modelContext.delete(record)
+        }
+        saveContext()
     }
 
     private static let customSubjectsKey = "studyCustomSubjects"
@@ -1910,12 +1930,51 @@ private enum DemoDataSeeder {
         }
     }
 
+    /// Every classified Demo log should remain playable, even if its original local file was removed.
+    static func restoreMissingRecordingReferences(
+        in records: [StudySessionRecord],
+        recordingDirectory: URL
+    ) -> Bool {
+        var didRestore = false
+
+        for record in records {
+            let fileExists = record.recordingFileName.map {
+                FileManager.default.fileExists(
+                    atPath: recordingDirectory.appendingPathComponent($0).path
+                )
+            } ?? false
+            guard !fileExists else { continue }
+
+            let index = sessionIndex(for: record.id) ?? fallbackMediaIndex(for: record.id)
+            record.recordingFileName = recordingFileName(for: index)
+            didRestore = true
+        }
+
+        return didRestore
+    }
+
     private static func recordingFileName(for index: Int) -> String {
         String(format: "demo-session-%02d.mp4", index + 1)
     }
 
     private static func mediaResourceName(for index: Int) -> String {
         String(format: "demo-%02d", (index % 22) + 1)
+    }
+
+    private static func sessionIndex(for id: UUID) -> Int? {
+        guard let suffix = id.uuidString.split(separator: "-").last,
+              let sessionNumber = Int(suffix),
+              (1...32).contains(sessionNumber) else {
+            return nil
+        }
+        return sessionNumber - 1
+    }
+
+    private static func fallbackMediaIndex(for id: UUID) -> Int {
+        let checksum = id.uuidString.unicodeScalars.reduce(0) { partialResult, scalar in
+            partialResult + Int(scalar.value)
+        }
+        return checksum % 32
     }
 
     static func makePresentationData(from sessions: [StudySession], now: Date = .now) -> PresentationData {
@@ -1934,10 +1993,15 @@ private enum DemoDataSeeder {
             FriendProfile(id: uuid("D2000000-0000-4000-8000-000000000014"), name: "りん", grade: "高校2年生", accent: .indigo, streakDays: 6, isStudying: false, currentSubject: nil, studyStartedAt: nil, statusMessage: "また明日がんばろう", avatarEmoji: "📝", avatarColor: ProfileAvatarColor.sky.rawValue, isOnline: false, studyStatus: .offline, todayStudyTime: 0)
         ]
         let authors = [(profile.id, profile.displayName, profile.avatarEmoji)] + friends.map { ($0.id, $0.name, $0.avatarEmoji) }
-        let feed = sessions.prefix(6).enumerated().map { index, session in
-            let author = authors[index % authors.count]
-            return FeedStudySession(session: session, authorID: author.0, authorName: author.1, authorEmoji: author.2, likeCount: 2 + index, isLikedByCurrentUser: index == 1)
-        }
+        let feed = sessions
+            .filter { !$0.subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter { $0.subject != "未分類" && $0.recordingFileName != nil }
+            .prefix(6)
+            .enumerated()
+            .map { index, session in
+                let author = authors[index % authors.count]
+                return FeedStudySession(session: session, authorID: author.0, authorName: author.1, authorEmoji: author.2, likeCount: 2 + index, isLikedByCurrentUser: index == 1)
+            }
         let notifications = [
             CloudInAppNotification(id: uuid("D3000000-0000-4000-8000-000000000001"), kind: "streak", body: "12日連続記録中。今日も一歩ずつ進もう！", createdAt: now.addingTimeInterval(-1_800)),
             CloudInAppNotification(id: uuid("D3000000-0000-4000-8000-000000000002"), kind: "friend", body: "あおいさんが英語を勉強中です。", createdAt: now.addingTimeInterval(-4_200)),
