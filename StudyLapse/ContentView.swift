@@ -460,7 +460,7 @@ private struct HomeScreen: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    if store.hasAuthenticatedCloudSession && !store.requiresCloudProfileSetup {
+                    if store.isCloudSyncEnabled {
                         OnlineFriendsCarousel(
                             onSelect: { friend in selectedFriend = friend },
                             onStartSolo: { isConfirmingSoloStart = true },
@@ -468,7 +468,7 @@ private struct HomeScreen: View {
                         )
                     }
 
-                    if store.hasAuthenticatedCloudSession && !store.requiresCloudProfileSetup {
+                    if store.isCloudSyncEnabled {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack {
                                 Text("みんなのLog")
@@ -505,7 +505,25 @@ private struct HomeScreen: View {
                             }
                         }
                     }
-                    else {
+                    else if store.hasAuthenticatedCloudSession, let cloudError = store.cloudErrorMessage {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Text("みんなのLog")
+                                .font(.system(size: 28, weight: .bold, design: .rounded))
+                            LogSectionFrame {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Label("クラウド機能を一時停止中", systemImage: "exclamationmark.icloud")
+                                        .font(.headline)
+                                        .foregroundStyle(.orange)
+                                    Text(cloudError)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                    Text("端末内の記録と勉強タイマーはそのまま利用できます。")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    } else {
                         VStack(alignment: .leading, spacing: 14) {
                             Text("みんなのLog")
                                 .font(.system(size: 28, weight: .bold, design: .rounded))
@@ -3565,7 +3583,7 @@ private struct LogRow: View {
             HStack(spacing: 6) {
                 SubjectTagChip(subject: session.subject, color: store.subjectColor(for: session.subject))
                 TagChip(
-                    text: session.mode == .solo ? "# 一人で集中" : "# \(session.friendName.isEmpty ? "友達と勉強" : session.friendName)",
+                    text: session.mode == .solo ? "# 一人で集中" : "・# \(session.friendName.isEmpty ? "友達と勉強" : session.friendName)",
                     color: Color(red: 0.96, green: 0.96, blue: 0.98),
                     textColor: .secondary
                 )
@@ -3622,13 +3640,24 @@ private struct LogRow: View {
     }
 
     private func feedSyncStatus(_ item: FeedStudySession) -> some View {
-        Label(
-            item.session.syncState == .failed ? "投稿を待機中です" : "投稿中です",
-            systemImage: item.session.syncState == .failed ? "icloud.and.arrow.up" : "arrow.up.circle.fill"
-        )
-        .font(.system(size: 11, weight: .bold, design: .rounded))
-        .foregroundStyle(item.session.syncState == .failed ? Color.orange : StudyTheme.accent)
-        .lineLimit(1)
+        HStack(spacing: 6) {
+            Label(
+                item.session.syncState == .failed ? "投稿を待機中です" : "投稿中です",
+                systemImage: item.session.syncState == .failed ? "icloud.and.arrow.up" : "arrow.up.circle.fill"
+            )
+            .font(.system(size: 11, weight: .bold, design: .rounded))
+            .foregroundStyle(item.session.syncState == .failed ? Color.orange : StudyTheme.accent)
+            .lineLimit(1)
+
+            if item.session.syncState == .failed {
+                Button("再試行") {
+                    Task { await store.retrySync(for: item.session) }
+                }
+                .font(.system(size: 11, weight: .bold, design: .rounded))
+                .buttonStyle(.plain)
+                .foregroundStyle(StudyTheme.accent)
+            }
+        }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(StudyTheme.cardFallback, in: Capsule())
@@ -3654,7 +3683,8 @@ private struct LogRow: View {
     }
 
     private func showPlayer() {
-        if recordingURL != nil {
+        Task {
+            guard await store.refreshPlayableURL(for: session) != nil else { return }
             isShowingPlayer = true
         }
     }

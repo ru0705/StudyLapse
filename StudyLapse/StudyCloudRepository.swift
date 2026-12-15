@@ -6,6 +6,50 @@
 import Foundation
 import Supabase
 
+enum StudyCloudErrorMessage {
+    static func message(for error: Error) -> String {
+        let restrictedMessage = "Supabaseの利用制限によりクラウド機能を利用できません。端末内の記録は利用できます。管理者がプランまたは利用制限を確認してください。"
+
+        if let httpError = error as? HTTPError, httpError.response.statusCode == 402 {
+            return restrictedMessage
+        }
+
+        if let authError = error as? AuthError {
+            switch authError {
+            case let .api(message: message, errorCode: _, underlyingData: _, underlyingResponse: response):
+                if response.statusCode == 402 || message.localizedCaseInsensitiveContains("exceed_cached_egress_quota") {
+                    return restrictedMessage
+                }
+            default:
+                break
+            }
+        }
+
+        if let postgrestError = error as? PostgrestError,
+           postgrestError.message.localizedCaseInsensitiveContains("exceed_cached_egress_quota") {
+            return restrictedMessage
+        }
+
+        let description = error.localizedDescription
+        if description.localizedCaseInsensitiveContains("exceed_cached_egress_quota") || description.contains("402") {
+            return restrictedMessage
+        }
+
+        return "クラウドに接続できませんでした。通信を確認してください。端末内の記録は利用できます。"
+    }
+}
+
+enum StudyMediaURLExpiration {
+    static func date(from url: URL) -> Date? {
+        guard let expires = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+            .first(where: { $0.name == "expires" })?.value,
+              let timestamp = TimeInterval(expires) else {
+            return nil
+        }
+        return Date(timeIntervalSince1970: timestamp)
+    }
+}
+
 nonisolated struct CloudProfile: Codable, Sendable {
     let id: UUID
     let displayName: String
@@ -192,6 +236,16 @@ nonisolated struct CloudCallInvite: Codable, Identifiable, Sendable {
     let failureReason: String?
 }
 
+nonisolated struct CloudTURNIceServer: Codable, Sendable {
+    let urls: [String]
+    let username: String?
+    let credential: String?
+}
+
+private nonisolated struct CloudTURNResponse: Codable, Sendable {
+    let iceServers: [CloudTURNIceServer]
+}
+
 nonisolated struct CloudUserPresence: Codable, Sendable {
     let userId: UUID
     let isForeground: Bool
@@ -232,6 +286,23 @@ private nonisolated struct MediaUpdate: Codable, Sendable {
     let videoPath: String?
     let thumbnailPath: String?
     let mediaState: StudySyncState
+
+    private enum CodingKeys: String, CodingKey {
+        case videoPath
+        case thumbnailPath
+        case mediaState
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(videoPath, forKey: .videoPath)
+        try container.encode(thumbnailPath, forKey: .thumbnailPath)
+        try container.encode(mediaState, forKey: .mediaState)
+    }
+}
+
+private nonisolated struct MediaUpdateConfirmation: Codable, Sendable {
+    let id: UUID
 }
 
 private nonisolated struct SessionMediaPaths: Codable, Sendable {
@@ -293,6 +364,7 @@ private nonisolated struct UserPresencePayload: Codable, Sendable {
 final class StudyCloudRepository {
     private let client: SupabaseClient
     private let mediaBucket = "study-media"
+    private let mediaWorkerURL = URL(string: "https://studylapse-media.studylapse-media.workers.dev")!
     init() {
         client = SupabaseClientProvider.client
     }
@@ -326,8 +398,13 @@ final class StudyCloudRepository {
                 .single()
                 .execute()
                 .value
-        } catch {
+        } catch let error as PostgrestError where error.code == "PGRST116" {
+            // `single()` uses PGRST116 when the signed-in user has not created a profile yet.
             return nil
+        } catch {
+            // Service restrictions, authentication failures, and network errors must not be
+            // mistaken for a missing profile.
+            throw error
         }
     }
 
@@ -472,6 +549,14 @@ final class StudyCloudRepository {
         } catch {
             return nil
         }
+    }
+
+    func fetchTURNIceServers() async throws -> [CloudTURNIceServer] {
+        let url = mediaWorkerURL.appending(path: "turn-credentials")
+        let request = try await mediaWorkerRequest(url: url, method: "GET")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateMediaResponse(response)
+        return try JSONDecoder().decode(CloudTURNResponse.self, from: data).iceServers
     }
 
     func upsertPresence(
@@ -689,16 +774,17 @@ final class StudyCloudRepository {
         userID: UUID,
         sessionID: UUID
     ) async throws -> String {
-        // Storage RLS compares the first folder with auth.uid(), whose text form is lowercase.
-        let path = "\(userID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())/timelapse.mov"
-        _ = try await client.storage
-            .from(mediaBucket)
-            .upload(
-                path,
-                fileURL: localURL,
-                options: FileOptions(contentType: "video/quicktime", upsert: true)
-            )
-        return path
+        let objectPath = "\(userID.uuidString.lowercased())/\(sessionID.uuidString.lowercased())/timelapse.mov"
+        var components = URLComponents(url: mediaWorkerURL.appending(path: "upload"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "path", value: objectPath)]
+        var request = try await mediaWorkerRequest(url: components.url!, method: "PUT")
+        request.setValue("video/quicktime", forHTTPHeaderField: "Content-Type")
+        let fileSize = try localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let fileSize, fileSize > 0 else { throw CocoaError(.fileReadUnknown) }
+        request.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+        let (_, response) = try await URLSession.shared.upload(for: request, fromFile: localURL)
+        try validateMediaResponse(response)
+        return "r2:\(objectPath)"
     }
 
     func markMediaUploaded(
@@ -706,7 +792,8 @@ final class StudyCloudRepository {
         videoPath: String?,
         thumbnailPath: String? = nil
     ) async throws {
-        try await client
+        let userID = try await client.auth.session.user.id
+        let _: MediaUpdateConfirmation = try await client
             .from("study_sessions")
             .update(
                 MediaUpdate(
@@ -716,7 +803,11 @@ final class StudyCloudRepository {
                 )
             )
             .eq("id", value: sessionID.uuidString)
+            .eq("user_id", value: userID.uuidString)
+            .select("id")
+            .single()
             .execute()
+            .value
     }
 
     func deleteVideoMedia(
@@ -725,12 +816,17 @@ final class StudyCloudRepository {
         thumbnailPath: String?
     ) async throws {
         if let videoPath {
-            _ = try await client.storage
-                .from(mediaBucket)
-                .remove(paths: [videoPath])
+            if let objectPath = r2ObjectPath(videoPath) {
+                try await deleteR2Object(path: objectPath)
+            } else {
+                _ = try await client.storage
+                    .from(mediaBucket)
+                    .remove(paths: [videoPath])
+            }
         }
 
-        try await client
+        let userID = try await client.auth.session.user.id
+        let _: MediaUpdateConfirmation = try await client
             .from("study_sessions")
             .update(
                 MediaUpdate(
@@ -740,11 +836,23 @@ final class StudyCloudRepository {
                 )
             )
             .eq("id", value: sessionID.uuidString)
+            .eq("user_id", value: userID.uuidString)
+            .select("id")
+            .single()
             .execute()
+            .value
     }
 
     func playableURL(for remotePath: String) async throws -> URL {
-        try await client.storage
+        if let objectPath = r2ObjectPath(remotePath) {
+            var components = URLComponents(url: mediaWorkerURL.appending(path: "signed"), resolvingAgainstBaseURL: false)!
+            components.queryItems = [URLQueryItem(name: "path", value: objectPath)]
+            let request = try await mediaWorkerRequest(url: components.url!, method: "GET")
+            let (data, response) = try await URLSession.shared.data(for: request)
+            try validateMediaResponse(response)
+            return try JSONDecoder().decode(R2SignedMediaResponse.self, from: data).url
+        }
+        return try await client.storage
             .from(mediaBucket)
             .createSignedURL(path: remotePath, expiresIn: 60 * 30)
     }
@@ -758,11 +866,14 @@ final class StudyCloudRepository {
             .execute()
             .value
 
-        let paths = [media.videoPath, media.thumbnailPath].compactMap { $0 }
-        if !paths.isEmpty {
-            _ = try await client.storage
-                .from(mediaBucket)
-                .remove(paths: paths)
+        for path in [media.videoPath, media.thumbnailPath].compactMap({ $0 }) {
+            if let objectPath = r2ObjectPath(path) {
+                try await deleteR2Object(path: objectPath)
+            } else {
+                _ = try await client.storage
+                    .from(mediaBucket)
+                    .remove(paths: [path])
+            }
         }
 
         try await client
@@ -771,4 +882,40 @@ final class StudyCloudRepository {
             .eq("id", value: id.uuidString)
             .execute()
     }
+
+    private func mediaWorkerRequest(url: URL, method: String) async throws -> URLRequest {
+        let session = try await client.auth.session
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private func deleteR2Object(path: String) async throws {
+        var components = URLComponents(url: mediaWorkerURL.appending(path: "delete"), resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "path", value: path)]
+        let request = try await mediaWorkerRequest(url: components.url!, method: "DELETE")
+        let (_, response) = try await URLSession.shared.data(for: request)
+        try validateMediaResponse(response)
+    }
+
+    func deleteUploadedVideo(path: String) async throws {
+        guard let objectPath = r2ObjectPath(path) else { return }
+        try await deleteR2Object(path: objectPath)
+    }
+
+    private func r2ObjectPath(_ value: String) -> String? {
+        guard value.hasPrefix("r2:") else { return nil }
+        return String(value.dropFirst(3))
+    }
+
+    private func validateMediaResponse(_ response: URLResponse) throws {
+        guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+    }
+}
+
+private struct R2SignedMediaResponse: Decodable {
+    let url: URL
 }

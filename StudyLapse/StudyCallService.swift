@@ -112,6 +112,9 @@ final class StudyCallService: NSObject, ObservableObject {
     private var pendingRemoteCandidates: [RTCIceCandidate] = []
     private var isTearingDown = false
     private var currentInvite: CloudCallInvite?
+    private let cloudRepository = StudyCloudRepository()
+    private static let negotiatingSignalPollingInterval: Duration = .milliseconds(750)
+    private static let connectedSignalPollingInterval: Duration = .seconds(5)
     private let logger = Logger(subsystem: "app.kubota.haruka.StudyLapse", category: "StudyCall")
 
     override init() {
@@ -155,7 +158,16 @@ final class StudyCallService: NSObject, ObservableObject {
         state = .subscribing
 
         configureAudioSession()
-        configurePeerConnection()
+        let turnServers: [CloudTURNIceServer]
+        do {
+            turnServers = try await cloudRepository.fetchTURNIceServers()
+        } catch {
+            // Direct/STUN connectivity remains available while the TURN endpoint is
+            // unavailable, but the relay should be restored by the next call.
+            turnServers = []
+            logger.error("Failed to fetch TURN credentials")
+        }
+        configurePeerConnection(turnServers: turnServers)
         localVideoTrack.isEnabled = isCameraSending
         guard await subscribeToSignals(callID: invite.id) else { return }
         startCamera()
@@ -308,9 +320,19 @@ final class StudyCallService: NSObject, ObservableObject {
         try? session.setActive(true)
     }
 
-    private func configurePeerConnection() {
+    private func configurePeerConnection(turnServers: [CloudTURNIceServer]) {
         let configuration = RTCConfiguration()
-        configuration.iceServers = [RTCIceServer(urlStrings: ["stun:stun.l.google.com:19302"])]
+        let relayServers = turnServers.map { server in
+            RTCIceServer(
+                urlStrings: server.urls,
+                username: server.username ?? "",
+                credential: server.credential ?? ""
+            )
+        }
+        configuration.iceServers = relayServers + [
+            RTCIceServer(urlStrings: ["stun:stun.cloudflare.com:3478"]),
+            RTCIceServer(urlStrings: ["stun:stun.l.google.com:19302"])
+        ]
         configuration.sdpSemantics = .unifiedPlan
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         let connection = factory.peerConnection(with: configuration, constraints: constraints, delegate: self)
@@ -378,7 +400,10 @@ final class StudyCallService: NSObject, ObservableObject {
                 } catch {
                     self.logger.error("Failed to fetch study call signals")
                 }
-                try? await Task.sleep(for: .milliseconds(350))
+                let interval = self.state == .connected
+                    ? Self.connectedSignalPollingInterval
+                    : Self.negotiatingSignalPollingInterval
+                try? await Task.sleep(for: interval)
             }
         }
     }

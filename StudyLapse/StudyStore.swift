@@ -357,10 +357,14 @@ final class StudyStore {
     private let environment: AppEnvironment
     private let cloudRepository = StudyCloudRepository()
     private var remoteMediaURLs: [UUID: URL] = [:]
+    private var remoteMediaURLExpiresAt: [UUID: Date] = [:]
+    private var syncingSessionIDs: Set<UUID> = []
     private var callRefreshTask: Task<Void, Never>?
     private var callHeartbeatTask: Task<Void, Never>?
     private var presenceHeartbeatTask: Task<Void, Never>?
     private static let statusBeforeCallKey = "friendStudyStatusBeforeCall"
+    private static let idleCallPollingInterval: Duration = .seconds(15)
+    private static let activeCallPollingInterval: Duration = .seconds(5)
 
     init(modelContext: ModelContext, environment: AppEnvironment) {
         self.modelContext = modelContext
@@ -417,7 +421,8 @@ final class StudyStore {
                 _ = await (cloudData, subjects, friends, feed, notifications)
                 await self.beginCallMonitoring()
             } catch {
-                self.cloudErrorMessage = error.localizedDescription
+                self.requiresCloudProfileSetup = false
+                self.cloudErrorMessage = StudyCloudErrorMessage.message(for: error)
             }
         }
     }
@@ -442,7 +447,8 @@ final class StudyStore {
                 await beginCallMonitoring()
             }
         } catch {
-            cloudErrorMessage = error.localizedDescription
+            requiresCloudProfileSetup = false
+            cloudErrorMessage = StudyCloudErrorMessage.message(for: error)
         }
     }
 
@@ -454,7 +460,7 @@ final class StudyStore {
             await loadCloudProfileAndSharedData(for: userID)
             return true
         } catch {
-            cloudErrorMessage = "メールアドレスまたはパスワードを確認してください。"
+            cloudErrorMessage = StudyCloudErrorMessage.message(for: error)
             return false
         }
     }
@@ -491,8 +497,15 @@ final class StudyStore {
 
     private func loadCloudProfileAndSharedData(for userID: UUID) async {
         loadProfileTheme(for: userID)
-        cloudProfile = try? await cloudRepository.profile(for: userID)
-        requiresCloudProfileSetup = cloudProfile == nil
+        do {
+            cloudProfile = try await cloudRepository.profile(for: userID)
+            requiresCloudProfileSetup = cloudProfile == nil
+        } catch {
+            cloudProfile = nil
+            requiresCloudProfileSetup = false
+            cloudErrorMessage = StudyCloudErrorMessage.message(for: error)
+            return
+        }
         guard cloudProfile != nil else { return }
 
         async let cloudData: Void = refreshCloudData()
@@ -527,7 +540,7 @@ final class StudyStore {
             await refreshInAppNotifications()
             await beginCallMonitoring()
         } catch {
-            cloudErrorMessage = error.localizedDescription
+            cloudErrorMessage = StudyCloudErrorMessage.message(for: error)
         }
     }
 
@@ -678,6 +691,14 @@ final class StudyStore {
                     isLikedByCurrentUser: remoteSession?.isLikedByCurrentUser ?? false
                 )
             })
+            for feedSession in refreshedFeed {
+                guard let path = feedSession.session.remoteVideoPath,
+                      needsRemoteMediaURLRefresh(for: feedSession.id) else { continue }
+                cacheRemoteMediaURL(
+                    try? await cloudRepository.playableURL(for: path),
+                    for: feedSession.id
+                )
+            }
             feedSessions = refreshedFeed.sorted { $0.session.startedAt > $1.session.startedAt }
         } catch {
             // A local feed remains available while cloud data is unavailable.
@@ -800,6 +821,7 @@ final class StudyStore {
             feedSessions = []
             inAppNotifications = []
             remoteMediaURLs = [:]
+            remoteMediaURLExpiresAt = [:]
             requiresCloudProfileSetup = false
             try? await cloudRepository.signOut()
             return true
@@ -817,7 +839,11 @@ final class StudyStore {
         callRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refreshCallState()
-                try? await Task.sleep(for: .seconds(3))
+                guard let self, !Task.isCancelled else { return }
+                let interval = self.incomingCall == nil && self.activeCall == nil
+                    ? Self.idleCallPollingInterval
+                    : Self.activeCallPollingInterval
+                try? await Task.sleep(for: interval)
             }
         }
 
@@ -1103,6 +1129,43 @@ final class StudyStore {
         return remoteMediaURLs[session.id]
     }
 
+    func refreshPlayableURL(for session: StudySession) async -> URL? {
+        if let localURL = localRecordingURL(for: session) {
+            return localURL
+        }
+        guard let path = session.remoteVideoPath else { return nil }
+        if !needsRemoteMediaURLRefresh(for: session.id),
+           let cachedURL = remoteMediaURLs[session.id] {
+            return cachedURL
+        }
+
+        do {
+            let playableURL = try await cloudRepository.playableURL(for: path)
+            cacheRemoteMediaURL(playableURL, for: session.id)
+            return playableURL
+        } catch {
+            // Keep a still-valid cached URL usable if a refresh briefly fails.
+            guard let cachedURL = remoteMediaURLs[session.id],
+                  let expiry = remoteMediaURLExpiresAt[session.id],
+                  expiry.timeIntervalSinceNow > 0 else {
+                return nil
+            }
+            return cachedURL
+        }
+    }
+
+    private func needsRemoteMediaURLRefresh(for sessionID: UUID) -> Bool {
+        guard remoteMediaURLs[sessionID] != nil else { return true }
+        guard let expiry = remoteMediaURLExpiresAt[sessionID] else { return false }
+        return expiry.timeIntervalSinceNow <= 60
+    }
+
+    private func cacheRemoteMediaURL(_ url: URL?, for sessionID: UUID) {
+        guard let url else { return }
+        remoteMediaURLs[sessionID] = url
+        remoteMediaURLExpiresAt[sessionID] = StudyMediaURLExpiration.date(from: url)
+    }
+
     func recordingURL(forFileName fileName: String) -> URL {
         recordingDirectory().appendingPathComponent(fileName)
     }
@@ -1121,6 +1184,7 @@ final class StudyStore {
             try? FileManager.default.removeItem(at: recordingURL(forFileName: fileName))
         }
         remoteMediaURLs[session.id] = nil
+        remoteMediaURLExpiresAt[session.id] = nil
         sessions.removeAll { $0.id == session.id }
         if let record = fetchSessionRecords().first(where: { $0.id == session.id }) {
             modelContext.delete(record)
@@ -1151,6 +1215,7 @@ final class StudyStore {
         sessions[index].recordingFileName = nil
         sessions[index].remoteVideoPath = nil
         remoteMediaURLs[session.id] = nil
+        remoteMediaURLExpiresAt[session.id] = nil
 
         if let record = fetchSessionRecords().first(where: { $0.id == session.id }) {
             record.recordingFileName = nil
@@ -1650,7 +1715,39 @@ final class StudyStore {
     }
 
     private func syncFinishedSession(_ session: StudySession) async {
-        setSyncState(.uploading, for: session.id)
+        guard syncingSessionIDs.insert(session.id).inserted else { return }
+        defer { syncingSessionIDs.remove(session.id) }
+
+        for attempt in 0..<3 {
+            setSyncState(.uploading, for: session.id)
+            do {
+                try await uploadFinishedSession(session)
+                cloudErrorMessage = nil
+                return
+            } catch {
+                guard attempt < 2 else {
+                    markSessionSyncFailed(id: session.id, message: error.localizedDescription)
+                    cloudErrorMessage = "動画をクラウドへ同期できませんでした。端末には保存されているため、通信を確認してから再試行してください。"
+                    return
+                }
+
+                let delay: Duration = attempt == 0 ? .seconds(2) : .seconds(5)
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    func retrySync(for session: StudySession) async {
+        guard session.syncState == .failed else { return }
+        await syncFinishedSession(session)
+        await refreshFeed()
+    }
+
+    private func uploadFinishedSession(_ session: StudySession) async throws {
         guard session.visibility == .friends else {
             if let userID = await cloudRepository.currentUserID() {
                 try? await cloudRepository.deleteActiveSession(userID: userID)
@@ -1658,39 +1755,42 @@ final class StudyStore {
             setSyncState(.synced, for: session.id)
             return
         }
-        do {
-            let remoteSession = try await cloudRepository.complete(session)
-            if let userID = await cloudRepository.currentUserID() {
-                try? await cloudRepository.deleteActiveSession(userID: userID)
-            }
 
-            var updatedSession = remoteSession.studySession
-            // Cloud rows don't store the local filename. Keep it so playback never disappears
-            // while a signed URL is being refreshed.
-            updatedSession.recordingFileName = session.recordingFileName
-            if let localURL = localRecordingURL(for: session) {
-                let remotePath = try await cloudRepository.uploadVideo(
-                    localURL: localURL,
-                    userID: remoteSession.userId,
-                    sessionID: session.id
-                )
+        let remoteSession = try await cloudRepository.complete(session)
+        if let userID = await cloudRepository.currentUserID() {
+            try? await cloudRepository.deleteActiveSession(userID: userID)
+        }
+
+        var updatedSession = remoteSession.studySession
+        // Cloud rows don't store the local filename. Keep it so playback never disappears
+        // while a signed URL is being refreshed.
+        updatedSession.recordingFileName = session.recordingFileName
+        if let localURL = localRecordingURL(for: session) {
+            let remotePath = try await cloudRepository.uploadVideo(
+                localURL: localURL,
+                userID: remoteSession.userId,
+                sessionID: session.id
+            )
+            do {
                 try await cloudRepository.markMediaUploaded(
                     sessionID: session.id,
                     videoPath: remotePath
                 )
-                updatedSession.remoteVideoPath = remotePath
-                updatedSession.syncState = .synced
-                remoteMediaURLs[session.id] = try await cloudRepository.playableURL(for: remotePath)
-            } else {
-                updatedSession.syncState = .synced
+            } catch {
+                try? await cloudRepository.deleteUploadedVideo(path: remotePath)
+                throw error
             }
-
-            replaceLocalSession(with: updatedSession)
-            cloudErrorMessage = nil
-        } catch {
-            markSessionSyncFailed(id: session.id, message: error.localizedDescription)
-            cloudErrorMessage = "動画をクラウドへ同期できませんでした。端末には保存されているため、通信を確認してアプリを開き直してください。"
+            updatedSession.remoteVideoPath = remotePath
+            updatedSession.syncState = .synced
+            cacheRemoteMediaURL(
+                try await cloudRepository.playableURL(for: remotePath),
+                for: session.id
+            )
+        } else {
+            updatedSession.syncState = .synced
         }
+
+        replaceLocalSession(with: updatedSession)
     }
 
     private func refreshCloudData() async {
@@ -1717,8 +1817,12 @@ final class StudyStore {
             sessions = merged.values.sorted { $0.startedAt > $1.startedAt }
 
             for session in remoteSessions {
-                guard let path = session.remoteVideoPath else { continue }
-                remoteMediaURLs[session.id] = try? await cloudRepository.playableURL(for: path)
+                guard let path = session.remoteVideoPath,
+                      needsRemoteMediaURLRefresh(for: session.id) else { continue }
+                cacheRemoteMediaURL(
+                    try? await cloudRepository.playableURL(for: path),
+                    for: session.id
+                )
             }
         } catch {
             cloudErrorMessage = error.localizedDescription

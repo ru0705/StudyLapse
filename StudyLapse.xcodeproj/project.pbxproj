@@ -38,7 +38,26 @@
 		C0D00000000000000000001E /* OnboardingSource.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = C0D00000000000000000011E /* OnboardingSource.mp4 */; };
 		F1A000012F00000100000001 /* Supabase in Frameworks */ = {isa = PBXBuildFile; productRef = F1A000022F00000100000001 /* Supabase */; };
 		F2A000012F00000100000001 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = F2A000022F00000100000001 /* WebRTC */; };
+		E0A000012F00000100000001 /* StudyLapseRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0A000022F00000100000001 /* StudyLapseRegressionTests.swift */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		E0A0000C2F00000100000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = BA7A869C2FD6C752000D5AFB /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = BA7A86A32FD6C752000D5AFB;
+			remoteInfo = StudyLapse;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXTargetDependency section */
+		E0A0000B2F00000100000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = BA7A86A32FD6C752000D5AFB /* StudyLapse */;
+			targetProxy = E0A0000C2F00000100000001 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin PBXFileReference section */
 		BA7A86A42FD6C752000D5AFB /* StudyLapse.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = StudyLapse.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -72,6 +91,8 @@
 		C0D00000000000000000011C /* StudyMemoInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudyMemoInput.swift; sourceTree = "<group>"; };
 		C0D00000000000000000011D /* StudyLapseLaunchAnimation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudyLapseLaunchAnimation.swift; sourceTree = "<group>"; };
 		C0D00000000000000000011E /* OnboardingSource.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = OnboardingSource.mp4; sourceTree = "<group>"; };
+		E0A000022F00000100000001 /* StudyLapseRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudyLapseRegressionTests.swift; sourceTree = "<group>"; };
+		E0A000032F00000100000001 /* StudyLapseTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StudyLapseTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -84,6 +105,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E0A000062F00000100000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -91,6 +119,7 @@
 			isa = PBXGroup;
 			children = (
 				BA7A86A62FD6C752000D5AFB /* StudyLapse */,
+				E0A000052F00000100000001 /* StudyLapseTests */,
 				BA7A86A52FD6C752000D5AFB /* Products */,
 			);
 			sourceTree = "<group>";
@@ -140,6 +169,14 @@
 			path = StudyLapse;
 			sourceTree = "<group>";
 		};
+		E0A000052F00000100000001 /* StudyLapseTests */ = {
+			isa = PBXGroup;
+			children = (
+				E0A000022F00000100000001 /* StudyLapseRegressionTests.swift */,
+			);
+			path = StudyLapseTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -165,6 +202,24 @@
 			productReference = BA7A86A42FD6C752000D5AFB /* StudyLapse.app */;
 			productType = "com.apple.product-type.application";
 		};
+		E0A000042F00000100000001 /* StudyLapseTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E0A0000A2F00000100000001 /* Build configuration list for PBXNativeTarget "StudyLapseTests" */;
+			buildPhases = (
+				E0A000062F00000100000001 /* Frameworks */,
+				E0A000072F00000100000001 /* Sources */,
+				E0A000082F00000100000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				E0A0000B2F00000100000001 /* PBXTargetDependency */,
+			);
+			name = StudyLapseTests;
+			productName = StudyLapseTests;
+			productReference = E0A000032F00000100000001 /* StudyLapseTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -182,6 +237,10 @@
 								enabled = 1;
 							};
 						};
+					};
+					E0A000042F00000100000001 = {
+						CreatedOnToolsVersion = 26.4;
+						TestTargetID = BA7A86A32FD6C752000D5AFB;
 					};
 				};
 			};
@@ -204,6 +263,7 @@
 			projectRoot = "";
 			targets = (
 				BA7A86A32FD6C752000D5AFB /* StudyLapse */,
+				E0A000042F00000100000001 /* StudyLapseTests */,
 			);
 		};
 /* End PBXProject section */
@@ -216,6 +276,13 @@
 				C0D000000000000000000016 /* Assets.xcassets in Resources */,
 				C0D000000000000000000019 /* PrivacyInfo.xcprivacy in Resources */,
 				C0D00000000000000000001E /* OnboardingSource.mp4 in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E0A000082F00000100000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -271,6 +338,14 @@
 				C0D00000000000000000001B /* StudyLapsePose.mlmodel in Sources */,
 				C0D00000000000000000001C /* StudyMemoInput.swift in Sources */,
 				C0D00000000000000000001D /* StudyLapseLaunchAnimation.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		E0A000072F00000100000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E0A000012F00000100000001 /* StudyLapseRegressionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -558,7 +633,41 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
 			};
-			name = "Release-Demo";
+		name = "Release-Demo";
+		};
+		E0A000092F00000100000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = YUUQ9TWYM3;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.kubota.haruka.StudyLapseTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StudyLapse.app/StudyLapse";
+			};
+			name = Debug;
+		};
+		E0A0000D2F00000100000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = YUUQ9TWYM3;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.kubota.haruka.StudyLapseTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StudyLapse.app/StudyLapse";
+			};
+			name = Release;
 		};
 /* End XCBuildConfiguration section */
 
@@ -581,6 +690,15 @@
 				BA7A86B12FD6C753000D5AFB /* Release */,
 				D0E000000000000000000003 /* Debug-Demo */,
 				D0E000000000000000000004 /* Release-Demo */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E0A0000A2F00000100000001 /* Build configuration list for PBXNativeTarget "StudyLapseTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				E0A000092F00000100000001 /* Debug */,
+				E0A0000D2F00000100000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
